@@ -1,0 +1,10 @@
+packages:
+  - "packages/shared"
+  - "packages/ui"
+  - "panel"
+  - "client"
+  - "mobile"
+
+allowBuilds:
+  "@tailwindcss/oxide": true
+  esbuild: true

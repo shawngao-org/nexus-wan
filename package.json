@@ -1,0 +1,25 @@
+{
+  "name": "nexuswan-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "NexusWAN Unified Multi-Driver WAN/Mesh Control Plane, Edge Agent, Web Panel & Desktop Client",
+  "packageManager": "pnpm@12.31.0",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build:packages": "pnpm --filter @nexuswan/shared build && pnpm --filter @nexuswan/ui build",
+    "build:panel": "pnpm run build:packages && pnpm --filter @nexuswan/panel build",
+    "build:client": "pnpm run build:packages && pnpm --filter @nexuswan/client build",
+    "build:android": "./deploy/build-android.sh",
+    "build": "pnpm run build:packages && pnpm --filter @nexuswan/panel build && pnpm --filter @nexuswan/client build",
+    "typecheck": "pnpm -r typecheck",
+    "version:sync": "node scripts/sync-version.mjs",
+    "dev:panel": "pnpm --filter @nexuswan/panel dev",
+    "dev:client": "pnpm --filter @nexuswan/client dev"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  }
+}

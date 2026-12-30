@@ -1,0 +1,516 @@
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
+#[cfg(target_os = "macos")]
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tracing::{info, warn};
+
+use nexuswan_core::error::{ClientError, ClientResult};
+
+/// Tracks routes and DNS settings applied by `nexuswan-daemon` so they can be
+/// diff-updated during hot reload and deterministically cleaned up on disconnect.
+#[derive(Debug, Clone)]
+pub struct AppliedNetworkState {
+    pub interface_name: String,
+    pub assigned_ipv4: Ipv4Addr,
+    pub assigned_prefix: u8,
+    pub endpoint_ip: IpAddr,
+    pub physical_gateway: Option<String>,
+    pub endpoint_bypass_installed: bool,
+    pub installed_routes: BTreeSet<String>,
+    pub installed_dns: Vec<String>,
+}
+
+/// Parses an IPv4 CIDR address like `"10.100.0.5/24"` into `(ip, netmask, prefix_len)`.
+pub fn parse_ipv4_cidr(cidr: &str) -> ClientResult<(Ipv4Addr, Ipv4Addr, u8)> {
+    let trimmed = cidr.trim();
+    let (ip_part, prefix_part) = trimmed
+        .split_once('/')
+        .unwrap_or((trimmed, "32"));
+    let ip: Ipv4Addr = ip_part
+        .parse()
+        .map_err(|_| ClientError::InvalidConfig(format!("无效的虚拟网卡 IPv4 地址: {trimmed}")))?;
+    let prefix: u8 = prefix_part
+        .parse()
+        .map_err(|_| ClientError::InvalidConfig(format!("无效的 CIDR 掩码长度: {trimmed}")))?;
+    if prefix > 32 {
+        return Err(ClientError::InvalidConfig(format!(
+            "IPv4 CIDR 掩码超出范围: {trimmed}"
+        )));
+    }
+    let mask_u32 = if prefix == 0 {
+        0
+    } else {
+        (!0u32) << (32 - prefix)
+    };
+    Ok((ip, Ipv4Addr::from(mask_u32), prefix))
+}
+
+/// Resolves a `"host:port"` WireGuard gateway endpoint into a concrete `SocketAddr`.
+pub async fn resolve_gateway_endpoint(endpoint: &str) -> ClientResult<SocketAddr> {
+    let mut addrs = tokio::net::lookup_host(endpoint.trim())
+        .await
+        .map_err(|e| ClientError::InvalidConfig(format!("无法解析网关 Endpoint ({endpoint}): {e}")))?;
+    // Prefer IPv4 socket address when available for maximum NAT traversal compatibility.
+    let all: Vec<SocketAddr> = addrs.by_ref().collect();
+    if let Some(v4) = all.iter().find(|a| a.is_ipv4()) {
+        return Ok(*v4);
+    }
+    all.into_iter().next().ok_or_else(|| {
+        ClientError::InvalidConfig(format!("网关 Endpoint ({endpoint}) 未返回任何有效地址"))
+    })
+}
+
+/// Computes the network subnet CIDR (e.g. `10.100.0.5/24` -> `10.100.0.0/24`).
+fn canonical_ipv4_subnet(ip: Ipv4Addr, prefix: u8) -> String {
+    let mask = if prefix == 0 {
+        0
+    } else {
+        (!0u32) << (32 - prefix)
+    };
+    let net = Ipv4Addr::from(u32::from(ip) & mask);
+    format!("{net}/{prefix}")
+}
+
+/// Expands `allowed_ips` into concrete route entries:
+/// - `0.0.0.0/0` expands into split default routes `0.0.0.0/1` and `128.0.0.0/1` so the OS DHCP default route is preserved untouched.
+/// - Excludes the direct interface subnet if `prefix < 32` since the TUN driver configures the direct connected route.
+fn expand_target_routes(
+    allowed_ips: &[String],
+    assigned_ip: Ipv4Addr,
+    assigned_prefix: u8,
+) -> (BTreeSet<String>, bool) {
+    let direct_subnet = canonical_ipv4_subnet(assigned_ip, assigned_prefix);
+    let mut routes = BTreeSet::new();
+    let mut needs_exit_bypass = false;
+
+    for raw in allowed_ips {
+        let item = raw.trim();
+        if item.is_empty() || item.contains(':') {
+            continue;
+        }
+        if item == "0.0.0.0/0" {
+            needs_exit_bypass = true;
+            routes.insert("0.0.0.0/1".to_string());
+            routes.insert("128.0.0.0/1".to_string());
+            continue;
+        }
+        if let Ok((ip, _, pfx)) = parse_ipv4_cidr(item) {
+            let normalized = canonical_ipv4_subnet(ip, pfx);
+            if assigned_prefix < 32 && normalized == direct_subnet {
+                continue;
+            }
+            routes.insert(normalized);
+        }
+    }
+
+    (routes, needs_exit_bypass)
+}
+
+/// Applies initial AllowedIPs routes, Exit-Node endpoint loop-prevention bypass, and DNS servers.
+/// (Note: Subnet-Router forwarding runs purely in userspace via `UserspaceSubnetRouter`, requiring zero OS `ip_forward` or NAT rules.)
+pub async fn apply_routes_and_dns(
+    interface_name: &str,
+    assigned_ipv4: Ipv4Addr,
+    assigned_prefix: u8,
+    endpoint_ip: IpAddr,
+    allowed_ips: &[String],
+    dns_servers: &[String],
+) -> ClientResult<AppliedNetworkState> {
+    // Ensure direct connected subnet route is reachable via utun on macOS point-to-point interfaces
+    #[cfg(target_os = "macos")]
+    if assigned_prefix < 32 {
+        let direct_subnet = canonical_ipv4_subnet(assigned_ipv4, assigned_prefix);
+        let _ = add_interface_route(&direct_subnet, interface_name).await;
+    }
+
+    let (desired_routes, needs_exit_bypass) =
+        expand_target_routes(allowed_ips, assigned_ipv4, assigned_prefix);
+
+    let mut physical_gateway = None;
+    let mut endpoint_bypass_installed = false;
+
+    if needs_exit_bypass {
+        physical_gateway = detect_default_gateway().await;
+        if let (IpAddr::V4(ep_v4), Some(gw)) = (endpoint_ip, physical_gateway.as_deref()) {
+            if add_gateway_bypass_route(ep_v4, gw).await.is_ok() {
+                endpoint_bypass_installed = true;
+                info!(endpoint = %ep_v4, gateway = %gw, "Installed /32 physical gateway bypass for Exit Node");
+            }
+        }
+    }
+
+    let mut installed_routes = BTreeSet::new();
+    for cidr in &desired_routes {
+        match add_interface_route(cidr, interface_name).await {
+            Ok(()) => {
+                installed_routes.insert(cidr.clone());
+            }
+            Err(err) => {
+                warn!(cidr = %cidr, iface = %interface_name, error = %err, "Failed to install route");
+            }
+        }
+    }
+
+    let clean_dns: Vec<String> = dns_servers
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !clean_dns.is_empty() {
+        if let Err(err) = apply_platform_dns(interface_name, &clean_dns).await {
+            warn!(iface = %interface_name, error = %err, "Non-fatal DNS registration warning");
+        }
+    }
+
+    Ok(AppliedNetworkState {
+        interface_name: interface_name.to_string(),
+        assigned_ipv4,
+        assigned_prefix,
+        endpoint_ip,
+        physical_gateway,
+        endpoint_bypass_installed,
+        installed_routes,
+        installed_dns: clean_dns,
+    })
+}
+
+/// Diff-updates system routes and DNS servers in-place with 0ms tunnel interruption.
+pub async fn hot_update_routes_and_dns(
+    state: &mut AppliedNetworkState,
+    new_allowed_ips: &[String],
+    new_dns_servers: &[String],
+) -> ClientResult<()> {
+    let (desired_routes, needs_exit_bypass) = expand_target_routes(
+        new_allowed_ips,
+        state.assigned_ipv4,
+        state.assigned_prefix,
+    );
+
+    // Handle Exit-Node bypass transition
+    if needs_exit_bypass && !state.endpoint_bypass_installed {
+        if state.physical_gateway.is_none() {
+            state.physical_gateway = detect_default_gateway().await;
+        }
+        if let (IpAddr::V4(ep_v4), Some(gw)) =
+            (state.endpoint_ip, state.physical_gateway.as_deref())
+        {
+            if add_gateway_bypass_route(ep_v4, gw).await.is_ok() {
+                state.endpoint_bypass_installed = true;
+            }
+        }
+    }
+
+    // Remove obsolete routes first
+    let to_remove: Vec<String> = state
+        .installed_routes
+        .difference(&desired_routes)
+        .cloned()
+        .collect();
+    for cidr in to_remove {
+        let _ = delete_interface_route(&cidr, &state.interface_name).await;
+        state.installed_routes.remove(&cidr);
+    }
+
+    if !needs_exit_bypass && state.endpoint_bypass_installed {
+        if let (IpAddr::V4(ep_v4), Some(gw)) =
+            (state.endpoint_ip, state.physical_gateway.as_deref())
+        {
+            let _ = delete_gateway_bypass_route(ep_v4, gw).await;
+        }
+        state.endpoint_bypass_installed = false;
+    }
+
+    // Add newly pushed routes
+    let to_add: Vec<String> = desired_routes
+        .difference(&state.installed_routes)
+        .cloned()
+        .collect();
+    for cidr in to_add {
+        if add_interface_route(&cidr, &state.interface_name).await.is_ok() {
+            state.installed_routes.insert(cidr);
+        }
+    }
+
+    // Re-apply DNS if changed
+    let clean_dns: Vec<String> = new_dns_servers
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean_dns != state.installed_dns {
+        if clean_dns.is_empty() {
+            let _ = clear_platform_dns(&state.interface_name).await;
+        } else {
+            let _ = apply_platform_dns(&state.interface_name, &clean_dns).await;
+        }
+        state.installed_dns = clean_dns;
+    }
+
+    Ok(())
+}
+
+/// Deterministically cleans up all installed routes, Exit-Node bypass route, and custom DNS entries.
+pub async fn cleanup_routes_and_dns(state: &AppliedNetworkState) {
+    if !state.installed_dns.is_empty() {
+        let _ = clear_platform_dns(&state.interface_name).await;
+    }
+
+    for cidr in &state.installed_routes {
+        let _ = delete_interface_route(cidr, &state.interface_name).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    if state.assigned_prefix < 32 {
+        let direct_subnet = canonical_ipv4_subnet(state.assigned_ipv4, state.assigned_prefix);
+        let _ = delete_interface_route(&direct_subnet, &state.interface_name).await;
+    }
+
+    if state.endpoint_bypass_installed {
+        if let (IpAddr::V4(ep_v4), Some(gw)) =
+            (state.endpoint_ip, state.physical_gateway.as_deref())
+        {
+            let _ = delete_gateway_bypass_route(ep_v4, gw).await;
+        }
+    }
+}
+
+async fn run_cmd(program: &str, args: &[&str]) -> ClientResult<String> {
+    let out = Command::new(program)
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| ClientError::TunnelError(format!("{program} 执行失败: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(ClientError::TunnelError(format!(
+            "{program} {:?} 退出码异常: {stderr}",
+            args
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+async fn detect_default_gateway() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = run_cmd("/sbin/route", &["-n", "get", "default"]).await.ok()?;
+        for line in out.lines() {
+            let trimmed = line.trim();
+            if let Some(gw) = trimmed.strip_prefix("gateway:") {
+                let gw_ip = gw.trim();
+                if !gw_ip.is_empty() {
+                    return Some(gw_ip.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let out = run_cmd("ip", &["-4", "route", "show", "default"]).await.ok()?;
+        let tokens: Vec<&str> = out.split_whitespace().collect();
+        for win in tokens.windows(2) {
+            if win[0] == "via" {
+                return Some(win[1].to_string());
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let out = run_cmd(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-Command",
+                "(Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1).NextHop",
+            ],
+        )
+        .await
+        .ok()?;
+        let gw = out.trim();
+        if gw.is_empty() { None } else { Some(gw.to_string()) }
+    }
+}
+
+async fn add_gateway_bypass_route(endpoint_ip: Ipv4Addr, gateway: &str) -> ClientResult<()> {
+    let host_str = endpoint_ip.to_string();
+    #[cfg(target_os = "macos")]
+    {
+        let _ = run_cmd("/sbin/route", &["-n", "delete", "-host", &host_str]).await;
+        run_cmd("/sbin/route", &["-n", "add", "-host", &host_str, gateway]).await?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let cidr = format!("{host_str}/32");
+        run_cmd("ip", &["route", "replace", &cidr, "via", gateway]).await?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = run_cmd("route", &["delete", &host_str]).await;
+        run_cmd(
+            "route",
+            &["add", &host_str, "mask", "255.255.255.255", gateway, "metric", "1"],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn delete_gateway_bypass_route(endpoint_ip: Ipv4Addr, _gateway: &str) -> ClientResult<()> {
+    let host_str = endpoint_ip.to_string();
+    #[cfg(target_os = "macos")]
+    {
+        run_cmd("/sbin/route", &["-n", "delete", "-host", &host_str]).await?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let cidr = format!("{host_str}/32");
+        run_cmd("ip", &["route", "del", &cidr]).await?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        run_cmd("route", &["delete", &host_str]).await?;
+    }
+    Ok(())
+}
+
+async fn add_interface_route(cidr: &str, iface: &str) -> ClientResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = run_cmd("/sbin/route", &["-n", "delete", "-net", cidr, "-interface", iface]).await;
+        run_cmd("/sbin/route", &["-n", "add", "-net", cidr, "-interface", iface]).await?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        run_cmd("ip", &["route", "replace", cidr, "dev", iface]).await?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let iface_arg = format!("name={iface}");
+        let _ = run_cmd(
+            "netsh",
+            &["interface", "ipv4", "delete", "route", cidr, &iface_arg],
+        )
+        .await;
+        run_cmd(
+            "netsh",
+            &["interface", "ipv4", "add", "route", cidr, iface, "metric=5"],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn delete_interface_route(cidr: &str, iface: &str) -> ClientResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        run_cmd("/sbin/route", &["-n", "delete", "-net", cidr, "-interface", iface]).await?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        run_cmd("ip", &["route", "del", cidr, "dev", iface]).await?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        run_cmd("netsh", &["interface", "ipv4", "delete", "route", cidr, iface]).await?;
+    }
+    Ok(())
+}
+
+async fn apply_platform_dns(_iface: &str, servers: &[String]) -> ClientResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        // Use macOS SystemConfiguration dynamic store (`scutil`) just like wg-quick,
+        // avoiding persistent mutation of Wi-Fi / Ethernet plists across hard reboots.
+        let joined = servers.join(" ");
+        let script = format!(
+            "d.init\nd.add ServerAddresses * {joined}\nd.add SupplementalMatchDomains * \"\"\nset State:/Network/Service/io.nexuswan.daemon/DNS\nquit\n"
+        );
+        run_scutil(&script).await?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut args = vec!["dns", _iface];
+        for s in servers {
+            args.push(s.as_str());
+        }
+        let _ = run_cmd("resolvectl", &args).await;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(primary) = servers.first() {
+            let name_arg = format!("name={_iface}");
+            let addr_arg = format!("addr={primary}");
+            let _ = run_cmd(
+                "netsh",
+                &[
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "dnsservers",
+                    &name_arg,
+                    "static",
+                    &addr_arg,
+                    "primary",
+                    "validate=no",
+                ],
+            )
+            .await;
+        }
+    }
+    Ok(())
+}
+
+async fn clear_platform_dns(_iface: &str) -> ClientResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = "remove State:/Network/Service/io.nexuswan.daemon/DNS\nquit\n";
+        let _ = run_scutil(script).await;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = run_cmd("resolvectl", &["revert", _iface]).await;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let name_arg = format!("name={_iface}");
+        let _ = run_cmd(
+            "netsh",
+            &["interface", "ipv4", "set", "dnsservers", &name_arg, "dhcp"],
+        )
+        .await;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn run_scutil(script: &str) -> ClientResult<()> {
+    let mut child = Command::new("/usr/sbin/scutil")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ClientError::TunnelError(format!("无法启动 scutil: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(script.as_bytes())
+            .await
+            .map_err(|e| ClientError::TunnelError(format!("写入 scutil 失败: {e}")))?;
+    }
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| ClientError::TunnelError(format!("等待 scutil 退出失败: {e}")))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(ClientError::TunnelError(format!("scutil 执行异常: {err}")));
+    }
+    Ok(())
+}

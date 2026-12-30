@@ -1,0 +1,19 @@
+[package]
+name = "nexuswan-android-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nexuswan_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+nexuswan-core = { path = "../core", default-features = false }
+boringtun = "0.7"
+jni = "0.21"
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+tokio = { version = "1.43", default-features = false, features = ["rt", "net", "io-util", "time", "sync", "macros"] }
+libc = "0.2"

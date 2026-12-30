@@ -1,0 +1,88 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: nexuswan-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-nexuswan}
+      POSTGRES_PASSWORD: ${DB_PASS:-change_me_strong_postgres_password}
+      POSTGRES_DB: ${DB_NAME:-nexuswan}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-nexuswan} -d ${DB_NAME:-nexuswan}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  server:
+    build:
+      context: .
+      dockerfile: deploy/server.Dockerfile
+    container_name: nexuswan-server
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      SERVER_HTTP_ADDR: ":8080"
+      DB_DSN: postgres://${DB_USER:-nexuswan}:${DB_PASS:-change_me_strong_postgres_password}@postgres:5432/${DB_NAME:-nexuswan}?sslmode=disable
+      APP_MASTER_KEY: ${APP_MASTER_KEY:-change_me_32_char_minimum_master_encryption_key_2026}
+      JWT_SECRET: ${JWT_SECRET:-change_me_32_char_minimum_jwt_signing_secret_key_2026}
+      BOOTSTRAP_ADMIN_USER: ${BOOTSTRAP_ADMIN_USER:-admin}
+      BOOTSTRAP_ADMIN_PASS: ${BOOTSTRAP_ADMIN_PASS:-NexusWAN@2026!}
+      PUBLIC_SERVER_URL: ${PUBLIC_SERVER_URL:-http://localhost:8090}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8090}
+      AGENT_DOCKER_IMAGE: ${AGENT_DOCKER_IMAGE:-ghcr.io/nexuswan/nexuswan-agent:latest}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/v1/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  panel:
+    build:
+      context: .
+      dockerfile: deploy/panel.Dockerfile
+    container_name: nexuswan-panel
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
+    ports:
+      - "${PANEL_PORT:-8090}:80"
+
+  # Optional: co-located Edge Agent for single-VPS all-in-one deployments (`docker compose --profile all-in-one up -d`)
+  local-agent:
+    profiles: ["all-in-one"]
+    build:
+      context: .
+      dockerfile: deploy/agent.Dockerfile
+    container_name: nexuswan-local-agent
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.ip_forward=1
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.forwarding=1
+    ports:
+      - "${WG_PORT_RANGE:-51820-51830}:51820-51830/udp"
+    volumes:
+      - agent_cache:/var/lib/nexuswan-agent
+    environment:
+      NEXUS_SERVER_URL: ws://server:8080/api/v1/agent/stream
+      NEXUS_NODE_TOKEN: ${LOCAL_NODE_TOKEN:-}
+
+volumes:
+  pg_data:
+  agent_cache:

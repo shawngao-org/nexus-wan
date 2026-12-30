@@ -1,0 +1,29 @@
+# Standalone Edge Agent Deployment Template (for remote gateway VPS nodes)
+services:
+  nexuswan-agent:
+    image: ${AGENT_DOCKER_IMAGE:-ghcr.io/nexuswan/nexuswan-agent:latest}
+    build:
+      context: .
+      dockerfile: deploy/agent.Dockerfile
+    container_name: nexuswan-agent
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.ip_forward=1
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.forwarding=1
+    ports:
+      - "${WG_PORT_RANGE:-51820-51830}:51820-51830/udp"
+    volumes:
+      - agent_state:/var/lib/nexuswan-agent
+    environment:
+      NEXUS_SERVER_URL: ${NEXUS_SERVER_URL:?NEXUS_SERVER_URL is required}
+      NEXUS_NODE_TOKEN: ${NEXUS_NODE_TOKEN:?NEXUS_NODE_TOKEN is required}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+
+volumes:
+  agent_state:

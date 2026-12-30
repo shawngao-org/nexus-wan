@@ -1,0 +1,136 @@
+# ==============================================================================
+# OS & File System
+# ==============================================================================
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.directory
+.Trash-*
+
+# ==============================================================================
+# IDE, Editors & Temporary Files
+# ==============================================================================
+.idea/
+*.iml
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*.swo
+*.swn
+*~
+*.bak
+*.tmp
+*.orig
+
+# ==============================================================================
+# Environment, Secrets & Certificates
+# ==============================================================================
+.env
+.env.*
+!.env.example
+.local-dev/
+*.pem
+*.key
+*.crt
+*.p12
+*.jks
+*.keystore
+
+# ==============================================================================
+# Runtime Data, Databases & Logs
+# ==============================================================================
+data/
+logs/
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.pid
+*.seed
+*.pid.lock
+
+# ==============================================================================
+# Node.js / pnpm / TypeScript / Vite / React
+# ==============================================================================
+node_modules/
+.pnpm-store/
+.pnpm-debug.log*
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+dist/
+dist-ssr/
+*.tsbuildinfo
+.vite/
+.cache/
+.turbo/
+.eslintcache
+coverage/
+.nyc_output/
+
+# ==============================================================================
+# Go (server / agent / packages/go-pkg)
+# ==============================================================================
+bin/
+*.test
+*.out
+*.prof
+go.work.sum
+
+# ==============================================================================
+# Rust / Tauri (client/src-tauri)
+# ==============================================================================
+target/
+client/src-tauri/gen/schemas/
+**/*.rs.bk
+*.pdb
+
+# ==============================================================================
+# React Native / Android / Gradle / Kotlin (mobile)
+# ==============================================================================
+build/
+.gradle/
+.kotlin/
+.cxx/
+.externalNativeBuild/
+captures/
+mobile/android/local.properties
+mobile/android/app/src/main/jniLibs/
+mobile/android/app/*.keystore
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+.metro-health-check*
+*.jsbundle
+*.hbc
+mobile/ios/Pods/
+mobile/ios/build/
+xcuserdata/
+
+# ==============================================================================
+# Release, Installers & Native Binaries
+# ==============================================================================
+releases/
+dist-artifacts/
+*.exe
+*.dll
+*.so
+*.dylib
+*.dmg
+*.pkg
+*.deb
+*.ipk
+*.msi
+*.app/

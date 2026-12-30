@@ -1,0 +1,13 @@
+.git
+.env
+.local-dev
+**/node_modules
+**/dist
+client/src-tauri/target
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+**/.DS_Store
+**/._*
+releases

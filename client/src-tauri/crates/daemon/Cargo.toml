@@ -1,0 +1,27 @@
+[package]
+name = "nexuswan-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NexusWAN Privileged Cross-Platform WireGuard Daemon"
+
+[[bin]]
+name = "nexuswan-daemon"
+path = "src/main.rs"
+
+[dependencies]
+nexuswan-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+base64.workspace = true
+rand.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+boringtun = "0.7"
+tun = { version = "0.8", features = ["async"] }
+smoltcp.workspace = true
+socket2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

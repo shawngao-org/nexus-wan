@@ -1,0 +1,23 @@
+[package]
+name = "nexuswan-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["desktop"]
+desktop = ["dep:tokio", "dep:reqwest", "dep:url", "dep:hostname"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+rand.workspace = true
+aes-gcm.workspace = true
+sha2.workspace = true
+x25519-dalek.workspace = true
+tokio = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+hostname = { workspace = true, optional = true }
