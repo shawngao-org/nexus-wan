@@ -3,8 +3,8 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use nexuswan_core::error::{ClientError, ClientResult};
+use nexuswan_core::ipc::{locate_bundled_daemon_binary, DaemonStatusReport};
 pub use nexuswan_core::ipc::{query_daemon_status_graceful, send_daemon_request};
-use nexuswan_core::ipc::DaemonStatusReport;
 
 /// Triggers native OS privilege elevation to install and start `nexuswan-daemon`,
 /// then polls local IPC until the background service becomes responsive.
@@ -70,12 +70,18 @@ pub async fn install_daemon_elevated() -> ClientResult<DaemonStatusReport> {
         }
     }
 
-    for _ in 0..15 {
+    let mut last_report: Option<DaemonStatusReport> = None;
+    for _ in 0..25 {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let report = query_daemon_status_graceful().await;
-        if report.running {
+        if report.running && !report.needs_upgrade {
             return Ok(report);
         }
+        last_report = Some(report);
+    }
+
+    if let Some(report) = last_report.filter(|r| r.running) {
+        return Ok(report);
     }
 
     Err(ClientError::ServiceInstallFailed(
@@ -84,24 +90,15 @@ pub async fn install_daemon_elevated() -> ClientResult<DaemonStatusReport> {
 }
 
 fn locate_daemon_binary() -> ClientResult<PathBuf> {
+    if let Some(bundled) = locate_bundled_daemon_binary() {
+        return Ok(bundled);
+    }
+
     let bin_name = if cfg!(windows) {
         "nexuswan-daemon.exe"
     } else {
         "nexuswan-daemon"
     };
-
-    if let Ok(current_exe) = std::env::current_exe() {
-        if let Some(dir) = current_exe.parent() {
-            let sibling = dir.join(bin_name);
-            if sibling.exists() {
-                return Ok(sibling);
-            }
-            let resources = dir.join("../Resources").join(bin_name);
-            if resources.exists() {
-                return Ok(resources);
-            }
-        }
-    }
 
     #[cfg(target_os = "macos")]
     {

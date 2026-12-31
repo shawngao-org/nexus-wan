@@ -21,17 +21,17 @@
 
 ## What Is NexusWAN?
 
-NexusWAN is a self-hosted virtual networking suite built on WireGuard that brings together a **web control panel, distributed edge gateway nodes, and cross-platform clients** in a single monorepo. It aims to solve common pain points when running your own private mesh network:
+NexusWAN is a self-hosted **dual-engine (WireGuard + Tailscale)** virtual networking suite that brings together a **web control panel, distributed edge gateway/relay nodes, and cross-platform clients** in a single monorepo. It aims to solve common pain points when running your own private mesh network:
 
-- Official WireGuard setups require tedious manual key distribution and config edits across every machine whenever topologies change.
+- Official setups require tedious manual key distribution, per-machine config edits, or complex external coordination/DERP deployments.
 - When multiple devices or friends share a cloud VPS for networking, there is no built-in way to enforce per-user device limits, bandwidth caps, traffic quotas, or expiration dates.
 - Reaching non-client devices on a home or lab LAN traditionally requires enabling kernel IP forwarding and configuring host `iptables` NAT rules by hand.
 
 The platform is organized into three components:
 
-1. **Control Plane & Web Panel (`server` + `panel`)**: Handles accounts, RBAC permissions, virtual network orchestration, config distribution, and traffic telemetry. Requires no host network privileges and runs cleanly in standard Docker environments.
-2. **Edge Gateway Agent (`agent`)**: Deployed on servers with a public IP. Connects outbound to the control plane to pull configuration and handles actual WireGuard tunneling, rate limiting, and firewall/ACL enforcement. Can run co-located with the control plane or distributed across multiple regions.
-3. **Cross-Platform Clients (Desktop / Android / Linux CLI / OpenWrt / Docker)**: Join a virtual network in one step using a one-time enrollment link or panel credentials, with automatic background hot-sync for routes and subnet changes.
+1. **Control Plane & Web Panel (`server` + `panel`)**: Handles accounts, RBAC permissions, virtual network orchestration, config distribution, and traffic telemetry, plus an embedded `ts2021` coordination server compatible with official Tailscale clients (no external Headscale container needed). Requires no host network privileges and runs cleanly in standard Docker environments.
+2. **Edge Gateway Agent (`agent`)**: Deployed on servers with a public IP. Connects outbound to the control plane to pull configuration and provides **WireGuard tunneling/rate-limiting** as well as **self-hosted Tailscale DERP TLS relaying + UDP STUN** (with automatic self-signed certificate fingerprint pinning so raw IP nodes work without domains). Can run co-located with the control plane or distributed across multiple regions.
+3. **Cross-Platform Clients (NexusWAN Clients & Official Tailscale Apps)**: Join WireGuard networks via NexusWAN Desktop / Android / CLI / Docker clients, or join Tailscale networks directly from official Tailscale clients across any OS using a pre-auth key or interactive browser login.
 
 ---
 
@@ -76,17 +76,21 @@ Once running, open `http://<SERVER_IP>:8090` in your browser:
 
 1. Open **Edge Nodes** in the sidebar, click **New Node**, and enter the node name along with the gateway server's public IP or domain.
 2. After creation, the panel displays ready-to-run `Docker Run` and `Docker Compose` commands tailored for that node.
-3. Log in to your gateway server (or run directly on the same host for a single-server setup), execute the command, and open the configured **UDP port range** in your firewall / security group (default: `51820-51830/udp`).
+3. Log in to your gateway server (or run directly on the same host for a single-server setup), execute the command, and open the configured **UDP & TCP port range** in your firewall / security group (default: `51820-51830/udp` for WireGuard & STUN, `51820-51830/tcp` for self-hosted Tailscale DERP TLS relay).
 4. Within a few seconds, the node status in the panel will turn **Online**.
 
 ---
 
 ### 3. Create a Virtual Network & Enroll Devices
 
-1. Open **Virtual Networks**, click **New Network**, select the online edge node, and configure a virtual CIDR (e.g., `10.100.0.0/24`) and listen port (e.g., `51820`).
-2. Inside the network detail page, add devices in either of two ways:
-   - **Using NexusWAN Clients (Recommended)**: Click **Generate Enrollment Code** and copy the `nexuswan://...` URI or `nxwe_...` token into the client. Key generation, IP allocation, connection, and future subnet route updates are handled automatically.
-   - **Using Standard WireGuard Clients**: Click **Add Device** (keys are generated locally in the browser; private keys are never uploaded to the server), then scan the QR code or download the `.conf` file for official WireGuard apps (useful for platforms such as iOS).
+1. Open **Virtual Networks**, click **New Network**, select the online edge node and driver (**WireGuard** or **Tailscale**), and configure a virtual CIDR and listen port (e.g., `51820`).
+2. Inside the network detail page, add devices depending on the selected protocol:
+   - **WireGuard — Using NexusWAN Clients (Recommended)**: Click **Generate Enrollment Code** and copy the `nexuswan://...` URI or `nxwe_...` token into the client. Key generation, IP allocation, connection, and future subnet route updates are handled automatically.
+   - **WireGuard — Using Standard WireGuard Clients**: Click **Add Device** (keys are generated locally in the browser; private keys are never uploaded to the server), then scan the QR code or download the `.conf` file for official WireGuard apps.
+   - **Tailscale — Using Official Tailscale Clients**: Connect official Tailscale apps on Linux, macOS, Windows, iOS, Android, NAS, or routers with P2P NAT traversal and self-hosted Edge DERP relay:
+     - **Pre-Auth Key**: Click **Pre-Auth Key** to issue a one-time or reusable `nxwts_...` key and run `tailscale up --login-server=https://your-panel-url --authkey=nxwts_... --accept-routes`.
+     - **Interactive Browser Auth**: Run `tailscale up --login-server=https://your-panel-url --accept-routes` (or set the Custom Coordination Server URL in mobile/desktop GUI apps), then open the printed authorization URL in your browser to select a Tailscale network and approve the device.
+     - **Subnet Route Discovery**: Advertised routes (`--advertise-routes=192.168.50.0/24`) automatically appear under **Subnet Routes** in the panel for one-click admin approval.
 
 ---
 
@@ -96,7 +100,7 @@ The **Client Downloads** page in the web panel aggregates installers and setup g
 
 ### Desktop & Mobile
 - **Windows (x64)**: Run the installer or extract the portable archive, then paste an enrollment URI or sign in with your panel account.
-- **macOS (Apple Silicon / Intel)**: Available as `.dmg` and `.pkg` packages. On first connection, the app prompts to install a local background daemon so subsequent connections require no password prompts.
+- **macOS (Apple Silicon / Intel)**: Available as `.dmg` and `.pkg` packages. On first connection, the app prompts to install a local background daemon so subsequent connections require no password prompts. When upgrading later by dragging a new `.dmg` over `/Applications/NexusWAN.app`, the app automatically verifies the daemon binary digest and prompts to hot-upgrade the background `nexuswan-daemon` and `nexuswan` CLI in one click (installing via `.pkg` upgrades both automatically during installation).
   > **Note on Unsigned macOS Gatekeeper Prompts**: Because release binaries are not currently signed/notarized with a paid Apple Developer certificate, macOS Gatekeeper will block the app or background binaries on first launch. Open **System Settings → Privacy & Security**, scroll down to the Security section, and click **Open Anyway / Allow** (since both the main client and `nexuswan-daemon` are separate executables, you may need to approve them **multiple times**). Alternatively, enable **Anywhere** via `sudo spctl --master-disable` (`sudo spctl --global-disable` on macOS 15+) or strip the quarantine attribute directly with `sudo xattr -rd com.apple.quarantine /Applications/NexusWAN.app`.
 - **Android (arm64-v8a)**: Scan the QR code on the panel's **Client Downloads** page to download and install the `.apk`.
 
@@ -136,19 +140,23 @@ nexuswan up
 After installing the `nexuswan-cli` `.deb` package (or extracting the static binary tarball), common commands include:
 
 ```bash
-# Option 1: Join with a one-time enrollment URI (enables auto-connect on boot by default)
+# Option 1: Join with an enrollment URI (supports both WireGuard tokens and Tailscale Pre-Auth Keys)
 sudo nexuswan join 'nexuswan://enroll?server=...'
 
-# Option 2: Interactive login with panel credentials (supports 2FA accounts)
+# Option 2: Interactive login with panel credentials to pick a WireGuard or Tailscale network (supports 2FA)
 sudo nexuswan login --server https://wan.example.com --user admin
 
-# Show current tunnel status, assigned IP, live throughput, and quota usage
+# List all saved network profiles or show current tunnel, P2P/DERP status, throughput, and quota usage
+nexuswan list
 nexuswan status
 
 # List peers in the same network and run concurrent latency pings
 nexuswan peers --ping
 
-# Temporarily disconnect / reconnect the tunnel
+# Switch to another virtual network by name or UUID (prompts to authenticate & enroll if not yet registered locally)
+sudo nexuswan up "P2P"
+
+# Temporarily disconnect / reconnect the active tunnel
 sudo nexuswan down
 sudo nexuswan up
 
@@ -221,6 +229,21 @@ docker exec nexuswan-client nexuswan status
       proxy_set_header Host $host;
       proxy_set_header X-Real-IP $remote_addr;
       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_read_timeout 3600s;
+      proxy_send_timeout 3600s;
+  }
+
+  # 3. Official Tailscale ts2021 Noise protocol upgrade channel (required for Tailscale networks)
+  location = /ts2021 {
+      proxy_pass http://127.0.0.1:8090;
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection "upgrade";
+      proxy_set_header Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $scheme;
+      proxy_buffering off;
       proxy_read_timeout 3600s;
       proxy_send_timeout 3600s;
   }

@@ -86,6 +86,10 @@ func main() {
 		log.Error("system bootstrap failed", slog.Any("error", err))
 		os.Exit(1)
 	}
+	if err := networkSvc.InitTailscaleCoordinator(rootCtx, sysRepo, log); err != nil {
+		log.Error("tailscale ts2021 coordinator bootstrap failed", slog.Any("error", err))
+		os.Exit(1)
+	}
 
 	loginLimiter := ratelimit.NewLimiter(0.2, 8, 15*time.Minute)   // Burst 8, ~12 attempts/min per IP
 	redeemLimiter := ratelimit.NewLimiter(0.2, 6, 15*time.Minute)  // Burst 6, ~12 attempts/min per IP

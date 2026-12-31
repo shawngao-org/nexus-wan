@@ -2,18 +2,22 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Download,
   Gauge,
+  KeyRound,
   Laptop,
   Plus,
   QrCode,
   Search,
   Settings2,
   Sparkles,
+  Terminal,
   Trash2,
 } from 'lucide-react';
 import {
   Privileges,
   buildWireGuardConf,
   formatBytes,
+  formatClientModeLabel,
+  formatDateTime,
   formatRateLimitKbps,
   formatRelativeTime,
   formatThroughputBps,
@@ -23,6 +27,7 @@ import {
   type PageResult,
   type Peer,
   type PeerStatus,
+  type TailscalePreAuthKeyResult,
   type TrafficHourlyPoint,
   type UserSummary,
 } from '@nexuswan/shared';
@@ -99,6 +104,15 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
   const [enrollSuggestedName, setEnrollSuggestedName] = useState('');
   const [creatingEnroll, setCreatingEnroll] = useState(false);
   const [enrollResult, setEnrollResult] = useState<EnrollTokenCreatedResult | null>(null);
+
+  // Official Tailscale Pre-Auth Key & Interactive Join Modal
+  const [tsModalOpen, setTsModalOpen] = useState(false);
+  const [tsInteractiveOpen, setTsInteractiveOpen] = useState(false);
+  const [tsSuggestedName, setTsSuggestedName] = useState('');
+  const [tsTtlMinutes, setTsTtlMinutes] = useState('60');
+  const [tsReusable, setTsReusable] = useState(false);
+  const [creatingTsKey, setCreatingTsKey] = useState(false);
+  const [tsKeyResult, setTsKeyResult] = useState<TailscalePreAuthKeyResult | null>(null);
 
   // Slide-Over Peer Detail & QoS Drawer
   const [selectedPeer, setSelectedPeer] = useState<Peer | null>(null);
@@ -264,6 +278,27 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
     }
   };
 
+  const handleCreateTailscalePreAuthKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreatingTsKey(true);
+    try {
+      const res = await api.createTailscalePreAuthKey(network.id, {
+        suggested_name: tsSuggestedName.trim() || undefined,
+        owner_user_id: targetOwnerId || undefined,
+        ttl_minutes: Number(tsTtlMinutes) || 60,
+        reusable: tsReusable,
+      });
+      setTsKeyResult(res);
+      toast.success('Tailscale 预授权密钥已生成');
+    } catch (err) {
+      toast.error('生成预授权密钥失败', extractErrorMessage(err));
+    } finally {
+      setCreatingTsKey(false);
+    }
+  };
+
+  const browserLoginServerUrl = typeof window !== 'undefined' ? window.location.origin : '';
+
   const openPeerDrawer = useCallback(
     (peer: Peer) => {
       setSelectedPeer(peer);
@@ -377,6 +412,26 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
                 <span>添加设备</span>
               </Button>
             </CapabilityGuard>
+
+            <CapabilityGuard capabilities={network.capabilities} require="relay_management">
+              <Button variant="secondary" size="sm" onClick={() => setTsInteractiveOpen(true)}>
+                <Terminal className="h-3.5 w-3.5" />
+                <span>交互式接入</span>
+              </Button>
+              <Button
+                size="sm"
+                onClick={() => {
+                  setTsKeyResult(null);
+                  setTsSuggestedName('');
+                  setTsReusable(false);
+                  setTsTtlMinutes('60');
+                  setTsModalOpen(true);
+                }}
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>预授权密钥</span>
+              </Button>
+            </CapabilityGuard>
           </div>
         )}
       </div>
@@ -402,8 +457,7 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
                       {renderPeerStatusBadge(peer)}
                     </div>
                     <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                      {peer.device_os.toUpperCase()} ·{' '}
-                      {peer.client_mode === 'tauri_managed' ? '客户端托管' : '标准配置'} ·{' '}
+                      {peer.device_os.toUpperCase()} · {formatClientModeLabel(peer.client_mode)} ·{' '}
                       {formatRelativeTime(peer.last_handshake_at)}
                     </div>
                   </div>
@@ -433,10 +487,18 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
                     </div>
                   </div>
                   <div>
-                    <div className="font-sans text-zinc-400">限速策略</div>
-                    <div className="mt-0.5 font-sans text-zinc-600 dark:text-zinc-300">
-                      ↑ {formatRateLimitKbps(peer.effective_rate_up_kbps)} / ↓{' '}
-                      {formatRateLimitKbps(peer.effective_rate_down_kbps)}
+                    <div className="font-sans text-zinc-400">
+                      {network.capabilities.rate_limit ? '限速策略' : '连接端点'}
+                    </div>
+                    <div className="mt-0.5 truncate font-sans text-zinc-600 dark:text-zinc-300">
+                      {network.capabilities.rate_limit ? (
+                        <>
+                          ↑ {formatRateLimitKbps(peer.effective_rate_up_kbps)} / ↓{' '}
+                          {formatRateLimitKbps(peer.effective_rate_down_kbps)}
+                        </>
+                      ) : (
+                        <span className="font-mono">{peer.last_endpoint || '待上报'}</span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -452,7 +514,9 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
                   <th className="pr-4 pb-2.5 font-medium whitespace-nowrap">虚拟内网 IP</th>
                   <th className="pr-4 pb-2.5 font-medium whitespace-nowrap">状态 / 最近握手</th>
                   <th className="pr-4 pb-2.5 font-medium whitespace-nowrap">实时上下行速率</th>
-                  <th className="pr-4 pb-2.5 font-medium whitespace-nowrap">生效限速策略</th>
+                  <th className="pr-4 pb-2.5 font-medium whitespace-nowrap">
+                    {network.capabilities.rate_limit ? '生效限速策略' : '公网 / 局域网端点'}
+                  </th>
                   <th className="pr-4 pb-2.5 font-medium whitespace-nowrap">累计收发流量</th>
                   <th className="pb-2.5 text-right font-medium whitespace-nowrap">管理</th>
                 </tr>
@@ -466,8 +530,7 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
                         <div>
                           <div className="font-medium text-zinc-900 dark:text-zinc-100">{peer.name}</div>
                           <div className="text-[11px] text-zinc-400">
-                            {peer.device_os.toUpperCase()} ·{' '}
-                            {peer.client_mode === 'tauri_managed' ? '客户端托管' : '标准配置'}
+                            {peer.device_os.toUpperCase()} · {formatClientModeLabel(peer.client_mode)}
                           </div>
                         </div>
                       </div>
@@ -488,8 +551,14 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
                       <div className="text-indigo-600 dark:text-indigo-400">↑ {formatThroughputBps(peer.tx_bps)}</div>
                     </td>
                     <td className="py-3 pr-4 whitespace-nowrap tabular-nums text-zinc-500">
-                      <div>↑ {formatRateLimitKbps(peer.effective_rate_up_kbps)}</div>
-                      <div>↓ {formatRateLimitKbps(peer.effective_rate_down_kbps)}</div>
+                      {network.capabilities.rate_limit ? (
+                        <>
+                          <div>↑ {formatRateLimitKbps(peer.effective_rate_up_kbps)}</div>
+                          <div>↓ {formatRateLimitKbps(peer.effective_rate_down_kbps)}</div>
+                        </>
+                      ) : (
+                        <span className="font-mono text-xs">{peer.last_endpoint || '-'}</span>
+                      )}
                     </td>
                     <td className="py-3 pr-4 font-mono whitespace-nowrap tabular-nums text-zinc-600 dark:text-zinc-300">
                       {formatBytes(peer.total_rx_bytes + peer.total_tx_bytes)}
@@ -644,6 +713,108 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
             </ModalFooter>
           </div>
         )}
+      </Modal>
+
+      {/* Official Tailscale Pre-Auth Key Modal */}
+      <Modal open={tsModalOpen} onClose={() => setTsModalOpen(false)} title="生成 Tailscale 预授权密钥">
+        {!tsKeyResult ? (
+          <form onSubmit={handleCreateTailscalePreAuthKey} className="space-y-4">
+            <Input
+              label="设备备注名（可选）"
+              placeholder="留空则使用终端主机名"
+              value={tsSuggestedName}
+              onChange={(e) => setTsSuggestedName(e.target.value)}
+            />
+            <Select
+              label="密钥有效期"
+              value={tsTtlMinutes}
+              onChange={(e) => setTsTtlMinutes(e.target.value)}
+              options={[
+                { value: '60', label: '1 小时' },
+                { value: '1440', label: '24 小时' },
+                { value: '10080', label: '7 天' },
+                { value: '43200', label: '30 天' },
+                { value: '129600', label: '90 天' },
+              ]}
+            />
+            {canAllocateAny && selectableUsers.length > 0 && (
+              <Select
+                label="归属用户账号"
+                value={targetOwnerId}
+                onChange={(e) => setTargetOwnerId(e.target.value)}
+                options={[
+                  { value: '', label: `当前本人 (${user?.username})` },
+                  ...selectableUsers
+                    .filter((u) => u.id !== user?.id)
+                    .map((u) => ({ value: u.id, label: u.username })),
+                ]}
+              />
+            )}
+            <Switch checked={tsReusable} onChange={setTsReusable} label="允许重复使用（多台服务器批量接入）" />
+
+            <ModalFooter>
+              <Button type="button" variant="secondary" onClick={() => setTsModalOpen(false)}>
+                取消
+              </Button>
+              <Button type="submit" loading={creatingTsKey}>
+                <KeyRound className="h-4 w-4" />
+                <span>生成密钥与接入指令</span>
+              </Button>
+            </ModalFooter>
+          </form>
+        ) : (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500">
+              <span>{tsKeyResult.reusable ? '可重复使用' : '单次有效'}</span>
+              <span>过期时间: {formatDateTime(tsKeyResult.expires_at)}</span>
+            </div>
+            {tsKeyResult.enroll_uri && (
+              <div className="space-y-1.5">
+                <span className="text-xs font-medium text-zinc-500">NexusWAN 客户端一键接入链接</span>
+                <CopySnippet code={tsKeyResult.enroll_uri} />
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <span className="text-xs font-medium text-zinc-500">官方 Tailscale 客户端接入命令</span>
+              <CopySnippet code={tsKeyResult.cli_command} />
+            </div>
+            <div className="space-y-1.5">
+              <span className="text-xs font-medium text-zinc-500">预授权密钥 (AuthKey)</span>
+              <CopySnippet code={tsKeyResult.auth_key} />
+            </div>
+            <div className="space-y-1.5">
+              <span className="text-xs font-medium text-zinc-500">控制端地址 (Login Server URL)</span>
+              <CopySnippet code={tsKeyResult.login_server_url} />
+            </div>
+            <ModalFooter>
+              <Button onClick={() => setTsModalOpen(false)}>关闭</Button>
+            </ModalFooter>
+          </div>
+        )}
+      </Modal>
+
+      {/* Official Tailscale Interactive Browser Login Guide Modal */}
+      <Modal open={tsInteractiveOpen} onClose={() => setTsInteractiveOpen(false)} title="Tailscale 官方客户端接入指引">
+        <div className="space-y-4 text-xs">
+          <div className="space-y-1.5">
+            <span className="font-medium text-zinc-600 dark:text-zinc-300">
+              1. Linux / macOS / Windows 命令行登录
+            </span>
+            <CopySnippet code={`tailscale up --login-server=${browserLoginServerUrl} --accept-routes`} />
+          </div>
+          <div className="space-y-1.5">
+            <span className="font-medium text-zinc-600 dark:text-zinc-300">
+              2. iOS / Android / 桌面图形端自定义控制服务器地址
+            </span>
+            <CopySnippet code={browserLoginServerUrl} />
+          </div>
+          <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/80 p-3 text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-400">
+            在官方 Tailscale 客户端配置上述控制端地址并发起登录后，打开弹出的授权链接即可批准设备接入当前专网。
+          </div>
+          <ModalFooter>
+            <Button onClick={() => setTsInteractiveOpen(false)}>知道了</Button>
+          </ModalFooter>
+        </div>
       </Modal>
 
       {/* Peer Telemetry & Rate-Limit Control Drawer */}

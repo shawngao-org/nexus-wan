@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import type { EnrolledProfile } from '@nexuswan/shared';
+import { formatDriverBadge, type EnrolledProfile } from '@nexuswan/shared';
 import { Icon } from '../components/icons';
 import {
   ActionButton,
@@ -141,6 +141,10 @@ export function ProfilesSettingsView({
                           >
                             {p.config.network_name}
                           </Text>
+                          <StatusBadge
+                            label={formatDriverBadge(p.config.driver_type)}
+                            tone={p.config.driver_type === 'headscale' ? 'accent' : 'neutral'}
+                          />
                           <Text style={{ fontSize: 11.5, color: colors.textMuted, fontWeight: '600' }}>
                             v{p.config.config_version}
                           </Text>

@@ -12,6 +12,7 @@ import {
 import {
   BuiltinRoles,
   Privileges,
+  formatDriverBadge,
   type ACLGrant,
   type Network,
   type Role,
@@ -66,6 +67,8 @@ export function NetworkDetailPage() {
   const [editMtu, setEditMtu] = useState('1420');
   const [editIso, setEditIso] = useState<'mesh' | 'isolated'>('mesh');
   const [editNatExit, setEditNatExit] = useState(false);
+  const [editPublicDerp, setEditPublicDerp] = useState(false);
+  const [editMagicDns, setEditMagicDns] = useState(true);
   const [editActive, setEditActive] = useState(true);
   const [savingSettings, setSavingSettings] = useState(false);
 
@@ -153,6 +156,8 @@ export function NetworkDetailPage() {
     setEditMtu(String(network.mtu));
     setEditIso(network.isolation_mode);
     setEditNatExit(network.enable_nat_exit);
+    setEditPublicDerp(Boolean(network.driver_meta?.enable_public_derp));
+    setEditMagicDns(network.driver_meta?.enable_magic_dns !== false);
     setEditActive(network.status === 'active');
     setSettingsOpen(true);
   };
@@ -172,12 +177,19 @@ export function NetworkDetailPage() {
         dns_servers: dnsServers,
         mtu: Number(editMtu) || 1420,
         isolation_mode: editIso,
-        enable_nat_exit: editNatExit,
+        enable_nat_exit: network.driver_type === 'wireguard' ? editNatExit : false,
         status: editActive ? 'active' : 'stopped',
+        driver_meta:
+          network.driver_type === 'headscale'
+            ? {
+                enable_public_derp: editPublicDerp,
+                enable_magic_dns: editMagicDns,
+              }
+            : undefined,
       });
       setNetwork(updated);
       setSettingsOpen(false);
-      toast.success('专网配置已更新并推送至边缘网关');
+      toast.success('专网配置已更新并同步');
     } catch (err) {
       toast.error('保存配置失败', extractErrorMessage(err));
     } finally {
@@ -274,7 +286,7 @@ export function NetworkDetailPage() {
             <div className="flex flex-wrap items-center gap-2">
               <StatusDot state={network.node_connected && network.status === 'active' ? 'online' : 'warning'} />
               <h1 className="text-lg font-semibold tracking-tight sm:text-xl">{network.name}</h1>
-              <Badge tone="accent">{network.driver_type.toUpperCase()}</Badge>
+              <Badge tone="accent">{formatDriverBadge(network.driver_type)}</Badge>
               <Badge tone={network.isolation_mode === 'mesh' ? 'success' : 'warning'}>
                 {network.isolation_mode === 'mesh' ? '全互通' : '终端隔离'}
               </Badge>
@@ -283,11 +295,26 @@ export function NetworkDetailPage() {
 
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs text-zinc-500 tabular-nums dark:text-zinc-400">
               <span>网段: {network.cidr_v4}</span>
-              <span>
-                接口: {network.interface_name} ({network.gateway_ip_v4})
-              </span>
-              <span>Endpoint: {network.public_endpoint}</span>
-              <span className="max-w-full truncate sm:max-w-xs">网关公钥: {network.server_public_key}</span>
+              {network.driver_type === 'headscale' ? (
+                <>
+                  <span>实例: {network.interface_name}</span>
+                  <span>DERP/STUN: {network.public_endpoint} (TCP/UDP)</span>
+                  <span>
+                    MagicDNS:{' '}
+                    {network.driver_meta?.enable_magic_dns !== false
+                      ? `${network.interface_name}.nxw.internal`
+                      : '已关闭'}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span>
+                    接口: {network.interface_name} ({network.gateway_ip_v4})
+                  </span>
+                  <span>Endpoint: {network.public_endpoint}</span>
+                  <span className="max-w-full truncate sm:max-w-xs">网关公钥: {network.server_public_key}</span>
+                </>
+              )}
             </div>
           </div>
 
@@ -507,7 +534,7 @@ export function NetworkDetailPage() {
           <form onSubmit={handleSaveSettings} className="space-y-4">
             <Input label="专网名称" value={editName} onChange={(e) => setEditName(e.target.value)} required />
             <Input
-              label="对外连接 Endpoint"
+              label={network.driver_type === 'headscale' ? 'DERP 中继地址' : '对外连接 Endpoint'}
               value={editEndpoint}
               onChange={(e) => setEditEndpoint(e.target.value)}
               required
@@ -530,8 +557,19 @@ export function NetworkDetailPage() {
                 { value: 'isolated', label: 'Isolated 终端隔离' },
               ]}
             />
-            <Switch checked={editNatExit} onChange={setEditNatExit} label="启用 Exit Node 全局流量转发 NAT" />
-            <Switch checked={editActive} onChange={setEditActive} label="启用该虚拟专网数据面网卡" />
+            {network.driver_type === 'headscale' ? (
+              <>
+                <Switch checked={editMagicDns} onChange={setEditMagicDns} label="启用 MagicDNS 内网主机名解析" />
+                <Switch checked={editPublicDerp} onChange={setEditPublicDerp} label="启用官方公共 DERP 节点兜底" />
+              </>
+            ) : (
+              <Switch checked={editNatExit} onChange={setEditNatExit} label="启用 Exit Node 全局流量转发 NAT" />
+            )}
+            <Switch
+              checked={editActive}
+              onChange={setEditActive}
+              label={network.driver_type === 'headscale' ? '启用该专网与 DERP 中继服务' : '启用该虚拟专网数据面网卡'}
+            />
             <div className="grid grid-cols-2 gap-2.5 pt-2">
               <Button type="button" variant="secondary" onClick={() => setSettingsOpen(false)}>
                 取消

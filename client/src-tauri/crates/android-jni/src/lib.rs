@@ -1,5 +1,5 @@
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, RwLock};
@@ -19,12 +19,16 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 
 use nexuswan_core::crypto::{decode_key_32, generate_wireguard_keypair};
+use nexuswan_core::derp_client::SocketProtector;
+use nexuswan_core::mesh_dataplane::run_mesh_dataplane_loop;
+use nexuswan_core::mesh_types::{MeshTelemetrySnapshot, PublicTunnelSpec};
 
 const MAX_PACKET_BUF: usize = 65536;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct AndroidLiveMetrics {
     pub connected: bool,
+    pub driver_type: String,
     pub uptime_sec: u64,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -33,12 +37,17 @@ pub struct AndroidLiveMetrics {
     pub last_handshake_ago_sec: Option<u64>,
     pub handshake_rtt_ms: Option<u32>,
     pub packet_loss_pct: f32,
+    pub disco_public_key: Option<String>,
+    pub discovered_endpoints: Vec<String>,
+    pub derp_connected: bool,
+    pub p2p_direct_peers: u32,
 }
 
 pub struct AndroidTunnelHandle {
     metrics: Arc<RwLock<AndroidLiveMetrics>>,
     #[cfg(unix)]
     swap_tun_tx: mpsc::UnboundedSender<OwnedFd>,
+    topology_tx: Option<watch::Sender<Arc<PublicTunnelSpec>>>,
     stop_tx: watch::Sender<bool>,
     worker_thread: Option<JoinHandle<()>>,
 }
@@ -60,7 +69,7 @@ fn resolve_endpoint_sync(endpoint: &str) -> Result<SocketAddr, String> {
     let trimmed = endpoint.trim();
     let addrs: Vec<SocketAddr> = trimmed
         .to_socket_addrs()
-        .map_err(|e| format!("无法解析网关地址 ({trimmed}): {e}"))?
+        .map_err(|e| format!("无法解析网关/DERP 地址 ({trimmed}): {e}"))?
         .collect();
     if let Some(v4) = addrs.iter().find(|a| a.is_ipv4()) {
         return Ok(*v4);
@@ -68,7 +77,13 @@ fn resolve_endpoint_sync(endpoint: &str) -> Result<SocketAddr, String> {
     addrs
         .into_iter()
         .next()
-        .ok_or_else(|| format!("网关地址 ({trimmed}) 未返回任何有效 IP"))
+        .ok_or_else(|| format!("网关/DERP 地址 ({trimmed}) 未返回任何有效 IP"))
+}
+
+fn parse_primary_ipv4(addresses: &[String]) -> Option<Ipv4Addr> {
+    let first = addresses.first()?.trim();
+    let ip_part = first.split('/').next()?.trim();
+    ip_part.parse::<Ipv4Addr>().ok()
 }
 
 #[cfg(unix)]
@@ -127,32 +142,21 @@ pub extern "system" fn Java_io_nexuswan_mobile_vpn_NativeWireGuard_nativeGenerat
     }
 }
 
-/// Starts the BoringTun WireGuard userspace dataplane over an established Android `VpnService` TUN fd
-/// (ownership of `tun_fd` transfers to Rust via `ParcelFileDescriptor.detachFd()`).
+/// Starts either the single-gateway WireGuard dataplane OR the multi-peer Tailscale (`headscale`)
+/// P2P + TLS DERP + STUN + Disco dataplane from a serialized `PublicTunnelSpec` JSON string.
 #[no_mangle]
-pub extern "system" fn Java_io_nexuswan_mobile_vpn_NativeWireGuard_nativeStartTunnel<'local>(
+pub extern "system" fn Java_io_nexuswan_mobile_vpn_NativeWireGuard_nativeStartTunnelSpec<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     vpn_service: JObject<'local>,
     tun_fd: jint,
     private_key_j: JString<'local>,
-    server_pub_key_j: JString<'local>,
-    preshared_key_j: JString<'local>,
-    endpoint_j: JString<'local>,
-    keepalive_sec: jint,
+    spec_json_j: JString<'local>,
 ) -> jlong {
     #[cfg(not(unix))]
     {
-        let _ = (
-            vpn_service,
-            tun_fd,
-            private_key_j,
-            server_pub_key_j,
-            preshared_key_j,
-            endpoint_j,
-            keepalive_sec,
-        );
-        throw_illegal_state(&mut env, "Android WireGuard JNI 仅支持 Unix 平台");
+        let _ = (vpn_service, tun_fd, private_key_j, spec_json_j);
+        throw_illegal_state(&mut env, "Android JNI 仅支持 Unix 平台");
         return 0;
     }
 
@@ -162,26 +166,28 @@ pub extern "system" fn Java_io_nexuswan_mobile_vpn_NativeWireGuard_nativeStartTu
             throw_illegal_state(&mut env, "无效的 Android VPN TUN 文件描述符");
             return 0;
         }
-        // Immediately wrap detached fd in OwnedFd so any early failure closes it cleanly without leaks.
         let owned_tun = unsafe { OwnedFd::from_raw_fd(tun_fd) };
 
         let result = (|| -> Result<jlong, String> {
             set_fd_nonblocking(owned_tun.as_raw_fd())?;
 
             let priv_str = jstring_to_rust(&mut env, &private_key_j)?;
-            let pub_str = jstring_to_rust(&mut env, &server_pub_key_j)?;
-            let psk_str = jstring_to_rust(&mut env, &preshared_key_j)?;
-            let endpoint_str = jstring_to_rust(&mut env, &endpoint_j)?;
-
+            let spec_str = jstring_to_rust(&mut env, &spec_json_j)?;
             let priv_bytes = decode_key_32(&priv_str).map_err(|e| e.to_string())?;
-            let peer_pub_bytes = decode_key_32(&pub_str).map_err(|e| e.to_string())?;
-            let psk_bytes = if psk_str.trim().is_empty() {
-                None
-            } else {
-                Some(decode_key_32(&psk_str).map_err(|e| e.to_string())?)
-            };
+            let spec: PublicTunnelSpec = serde_json::from_str(&spec_str)
+                .map_err(|e| format!("解析隧道配置 JSON 失败: {e}"))?;
 
-            let endpoint_addr = resolve_endpoint_sync(&endpoint_str)?;
+            let is_mesh = spec.is_tailscale_mesh();
+            let target_endpoint_str = if is_mesh {
+                spec.derp_relay
+                    .as_ref()
+                    .map(|r| r.endpoint.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(spec.endpoint.trim())
+            } else {
+                spec.endpoint.trim()
+            };
+            let endpoint_addr = resolve_endpoint_sync(target_endpoint_str)?;
             let bind_addr = if endpoint_addr.is_ipv4() {
                 "0.0.0.0:0"
             } else {
@@ -193,7 +199,7 @@ pub extern "system" fn Java_io_nexuswan_mobile_vpn_NativeWireGuard_nativeStartTu
                 .set_nonblocking(true)
                 .map_err(|e| format!("设置 UDP 非阻塞模式失败: {e}"))?;
 
-            // Exempt outer WireGuard UDP socket from Android VPN routing table to prevent tunnel loops!
+            // Protect outer UDP socket from Android VPN routing table
             let protected = env
                 .call_method(
                     &vpn_service,
@@ -202,64 +208,137 @@ pub extern "system" fn Java_io_nexuswan_mobile_vpn_NativeWireGuard_nativeStartTu
                     &[JValue::Int(std_udp.as_raw_fd())],
                 )
                 .and_then(|v| v.z())
-                .map_err(|e| format!("调用 VpnService.protect 失败: {e}"))?;
+                .map_err(|e| format!("调用 VpnService.protect(UDP) 失败: {e}"))?;
             if !protected {
                 return Err("系统拒绝保护 VPN 外层 UDP 套接字 (protect=false)".into());
             }
 
-            let keepalive = if keepalive_sec > 0 && keepalive_sec <= 3600 {
-                Some(keepalive_sec as u16)
-            } else {
-                Some(25)
-            };
-
-            let tunn_idx = rand::rngs::OsRng.next_u32();
-            let tunn = Tunn::new(
-                BtStaticSecret::from(priv_bytes),
-                BtPublicKey::from(peer_pub_bytes),
-                psk_bytes,
-                keepalive,
-                tunn_idx,
-                None,
-            );
-
             let metrics = Arc::new(RwLock::new(AndroidLiveMetrics {
                 connected: true,
+                driver_type: spec.driver_type.clone(),
                 ..Default::default()
             }));
             let metrics_clone = Arc::clone(&metrics);
             let (stop_tx, stop_rx) = watch::channel(false);
             let (swap_tun_tx, swap_tun_rx) = mpsc::unbounded_channel::<OwnedFd>();
 
-            let worker_thread = std::thread::Builder::new()
-                .name("nxw-wg-android".into())
-                .spawn(move || {
-                    let rt = match tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        Ok(r) => r,
-                        Err(_) => return,
-                    };
-                    rt.block_on(run_android_dataplane(
-                        tunn,
-                        owned_tun,
-                        std_udp,
-                        endpoint_addr,
-                        metrics_clone,
-                        swap_tun_rx,
-                        stop_rx,
-                    ));
-                })
-                .map_err(|e| format!("启动数据面线程失败: {e}"))?;
+            if is_mesh {
+                let jvm = env
+                    .get_java_vm()
+                    .map_err(|e| format!("获取 Android JavaVM 失败: {e}"))?;
+                let vpn_global = env
+                    .new_global_ref(&vpn_service)
+                    .map_err(|e| format!("持有 VpnService GlobalRef 失败: {e}"))?;
 
-            let handle = Box::new(AndroidTunnelHandle {
-                metrics,
-                swap_tun_tx,
-                stop_tx,
-                worker_thread: Some(worker_thread),
-            });
-            Ok(Box::into_raw(handle) as jlong)
+                let protector: SocketProtector = Arc::new(move |fd: RawFd| {
+                    let mut guard_env = jvm
+                        .attach_current_thread()
+                        .map_err(|e| format!("Attach JNI thread failed: {e}"))?;
+                    let ok = guard_env
+                        .call_method(
+                            vpn_global.as_obj(),
+                            "protect",
+                            "(I)Z",
+                            &[JValue::Int(fd)],
+                        )
+                        .and_then(|v| v.z())
+                        .map_err(|e| format!("调用 VpnService.protect(DERP TCP) 失败: {e}"))?;
+                    if !ok {
+                        return Err("系统拒绝保护 DERP 外层 TCP 套接字 (protect=false)".into());
+                    }
+                    Ok(())
+                });
+
+                let assigned_ipv4 = parse_primary_ipv4(&spec.addresses);
+                let (topo_tx, topo_rx) = watch::channel(Arc::new(spec));
+                let worker_thread = std::thread::Builder::new()
+                    .name("nxw-mesh-android".into())
+                    .spawn(move || {
+                        let rt = match tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            Ok(r) => r,
+                            Err(_) => return,
+                        };
+                        rt.block_on(run_android_mesh_dataplane(
+                            priv_bytes,
+                            assigned_ipv4,
+                            owned_tun,
+                            std_udp,
+                            topo_rx,
+                            protector,
+                            metrics_clone,
+                            swap_tun_rx,
+                            stop_rx,
+                        ));
+                    })
+                    .map_err(|e| format!("启动 Tailscale Mesh 数据面线程失败: {e}"))?;
+
+                let handle = Box::new(AndroidTunnelHandle {
+                    metrics,
+                    swap_tun_tx,
+                    topology_tx: Some(topo_tx),
+                    stop_tx,
+                    worker_thread: Some(worker_thread),
+                });
+                Ok(Box::into_raw(handle) as jlong)
+            } else {
+                let peer_pub_bytes =
+                    decode_key_32(&spec.server_public_key).map_err(|e| e.to_string())?;
+                let psk_bytes = match spec.preshared_key.as_deref() {
+                    Some(s) if !s.trim().is_empty() => {
+                        Some(decode_key_32(s).map_err(|e| e.to_string())?)
+                    }
+                    _ => None,
+                };
+                let keepalive = if spec.persistent_keepalive > 0 && spec.persistent_keepalive <= 3600
+                {
+                    Some(spec.persistent_keepalive)
+                } else {
+                    Some(25)
+                };
+                let tunn_idx = rand::rngs::OsRng.next_u32();
+                let tunn = Tunn::new(
+                    BtStaticSecret::from(priv_bytes),
+                    BtPublicKey::from(peer_pub_bytes),
+                    psk_bytes,
+                    keepalive,
+                    tunn_idx,
+                    None,
+                );
+
+                let worker_thread = std::thread::Builder::new()
+                    .name("nxw-wg-android".into())
+                    .spawn(move || {
+                        let rt = match tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            Ok(r) => r,
+                            Err(_) => return,
+                        };
+                        rt.block_on(run_android_wg_dataplane(
+                            tunn,
+                            owned_tun,
+                            std_udp,
+                            endpoint_addr,
+                            metrics_clone,
+                            swap_tun_rx,
+                            stop_rx,
+                        ));
+                    })
+                    .map_err(|e| format!("启动 WireGuard 数据面线程失败: {e}"))?;
+
+                let handle = Box::new(AndroidTunnelHandle {
+                    metrics,
+                    swap_tun_tx,
+                    topology_tx: None,
+                    stop_tx,
+                    worker_thread: Some(worker_thread),
+                });
+                Ok(Box::into_raw(handle) as jlong)
+            }
         })();
 
         match result {
@@ -272,8 +351,33 @@ pub extern "system" fn Java_io_nexuswan_mobile_vpn_NativeWireGuard_nativeStartTu
     }
 }
 
-/// Atomically swaps the underlying Android TUN file descriptor during 0ms route/DNS hot-reload
-/// while keeping the encrypted WireGuard Noise session & handshake uninterrupted.
+/// Hot-updates Tailscale (`headscale`) peer topology, STUN endpoints, DERP relay, and firewall rules in 0ms!
+#[no_mangle]
+pub extern "system" fn Java_io_nexuswan_mobile_vpn_NativeWireGuard_nativeUpdateTopology<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle_ptr: jlong,
+    spec_json_j: JString<'local>,
+) -> jboolean {
+    if handle_ptr == 0 {
+        return JNI_FALSE;
+    }
+    let Ok(spec_str) = jstring_to_rust(&mut env, &spec_json_j) else {
+        return JNI_FALSE;
+    };
+    let Ok(spec) = serde_json::from_str::<PublicTunnelSpec>(&spec_str) else {
+        return JNI_FALSE;
+    };
+    let handle = unsafe { &*(handle_ptr as *const AndroidTunnelHandle) };
+    if let Some(tx) = handle.topology_tx.as_ref() {
+        if tx.send(Arc::new(spec)).is_ok() {
+            return JNI_TRUE;
+        }
+    }
+    JNI_FALSE
+}
+
+/// Atomically swaps the underlying Android TUN file descriptor during 0ms route/DNS hot-reload.
 #[no_mangle]
 pub extern "system" fn Java_io_nexuswan_mobile_vpn_NativeWireGuard_nativeSwapTunFd<'local>(
     mut env: JNIEnv<'local>,
@@ -309,7 +413,7 @@ pub extern "system" fn Java_io_nexuswan_mobile_vpn_NativeWireGuard_nativeSwapTun
     }
 }
 
-/// Returns live tunnel throughput, handshake age, RTT, and packet loss as a JSON string.
+/// Returns live tunnel throughput, handshake age, RTT, packet loss, and Tailscale P2P/DERP telemetry as JSON.
 #[no_mangle]
 pub extern "system" fn Java_io_nexuswan_mobile_vpn_NativeWireGuard_nativeGetMetricsJson<'local>(
     env: JNIEnv<'local>,
@@ -334,7 +438,7 @@ pub extern "system" fn Java_io_nexuswan_mobile_vpn_NativeWireGuard_nativeGetMetr
     }
 }
 
-///Cleanly stops the dataplane loop, closes the Android TUN fd, and releases native memory.
+/// Cleanly stops the dataplane loop, closes the Android TUN fd, and releases native memory.
 #[no_mangle]
 pub extern "system" fn Java_io_nexuswan_mobile_vpn_NativeWireGuard_nativeStopTunnel<'local>(
     _env: JNIEnv<'local>,
@@ -352,7 +456,118 @@ pub extern "system" fn Java_io_nexuswan_mobile_vpn_NativeWireGuard_nativeStopTun
 }
 
 #[cfg(unix)]
-async fn run_android_dataplane(
+#[allow(clippy::too_many_arguments)]
+async fn run_android_mesh_dataplane(
+    self_priv_32: [u8; 32],
+    assigned_ipv4: Option<Ipv4Addr>,
+    initial_tun: OwnedFd,
+    std_udp: std::net::UdpSocket,
+    topology_rx: watch::Receiver<Arc<PublicTunnelSpec>>,
+    protector: SocketProtector,
+    metrics: Arc<RwLock<AndroidLiveMetrics>>,
+    mut swap_tun_rx: mpsc::UnboundedReceiver<OwnedFd>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    #[allow(deprecated)]
+    let mut tun_async = match AsyncFd::new(initial_tun) {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    let udp = match UdpSocket::from_std(std_udp) {
+        Ok(u) => Arc::new(u),
+        Err(_) => return,
+    };
+
+    let started_at = Instant::now();
+    let (tun_out_tx, tun_out_rx) = mpsc::channel::<Vec<u8>>(4096);
+    let (tun_in_tx, mut tun_in_rx) = mpsc::channel::<Vec<u8>>(4096);
+    let shared_telemetry = Arc::new(RwLock::new(MeshTelemetrySnapshot::default()));
+
+    let mesh_task = tokio::spawn(run_mesh_dataplane_loop(
+        self_priv_32,
+        assigned_ipv4,
+        udp,
+        topology_rx,
+        tun_out_rx,
+        tun_in_tx,
+        Arc::clone(&shared_telemetry),
+        Some(protector),
+        stop_rx.clone(),
+    ));
+
+    let mut tun_buf = vec![0u8; MAX_PACKET_BUF];
+    let mut stats_timer = tokio::time::interval(Duration::from_secs(1));
+    stats_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow() {
+                    break;
+                }
+            }
+
+            maybe_new_fd = swap_tun_rx.recv() => {
+                if let Some(new_fd) = maybe_new_fd {
+                    #[allow(deprecated)]
+                    if let Ok(new_async) = AsyncFd::new(new_fd) {
+                        tun_async = new_async;
+                    }
+                }
+            }
+
+            readable = tun_async.readable() => {
+                let Ok(mut guard) = readable else {
+                    break;
+                };
+                match guard.try_io(|inner| read_raw_fd(inner.get_ref().as_raw_fd(), &mut tun_buf)) {
+                    Ok(Ok(n)) if n > 0 => {
+                        let _ = tun_out_tx.try_send(tun_buf[..n].to_vec());
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        if err.kind() != io::ErrorKind::Interrupted {
+                            break;
+                        }
+                    }
+                    Err(_would_block) => {}
+                }
+            }
+
+            Some(plain_ip) = tun_in_rx.recv() => {
+                let _ = write_raw_fd(tun_async.get_ref().as_raw_fd(), &plain_ip);
+            }
+
+            _ = stats_timer.tick() => {
+                if let (Ok(snap), Ok(mut m)) = (shared_telemetry.read(), metrics.write()) {
+                    m.connected = true;
+                    m.uptime_sec = started_at.elapsed().as_secs();
+                    m.rx_bytes = snap.rx_bytes;
+                    m.tx_bytes = snap.tx_bytes;
+                    m.rx_bps = snap.rx_bps;
+                    m.tx_bps = snap.tx_bps;
+                    m.last_handshake_ago_sec = snap.last_handshake_ago_sec;
+                    m.handshake_rtt_ms = snap.handshake_rtt_ms;
+                    m.packet_loss_pct = snap.packet_loss_pct;
+                    m.disco_public_key = snap.disco_public_key.clone();
+                    m.discovered_endpoints = snap.discovered_endpoints.clone();
+                    m.derp_connected = snap.derp_connected;
+                    m.p2p_direct_peers = snap.p2p_direct_peers;
+                }
+            }
+        }
+    }
+
+    let _ = mesh_task.await;
+    if let Ok(mut m) = metrics.write() {
+        m.connected = false;
+        m.rx_bps = 0;
+        m.tx_bps = 0;
+    }
+}
+
+#[cfg(unix)]
+async fn run_android_wg_dataplane(
     mut tunn: Tunn,
     initial_tun: OwnedFd,
     std_udp: std::net::UdpSocket,
@@ -376,7 +591,6 @@ async fn run_android_dataplane(
     let mut udp_buf = vec![0u8; MAX_PACKET_BUF];
     let mut scratch_buf = vec![0u8; MAX_PACKET_BUF];
 
-    // Emit initial WireGuard Noise IK handshake initiation immediately
     if let TunnResult::WriteToNetwork(packet) =
         tunn.format_handshake_initiation(&mut scratch_buf, false)
     {
@@ -405,7 +619,6 @@ async fn run_android_dataplane(
                 if let Some(new_fd) = maybe_new_fd {
                     #[allow(deprecated)]
                     if let Ok(new_async) = AsyncFd::new(new_fd) {
-                        // Dropping old `tun_async` automatically closes the previous Android TUN fd!
                         tun_async = new_async;
                     }
                 }

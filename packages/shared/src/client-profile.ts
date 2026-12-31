@@ -1,7 +1,11 @@
 import { NexusAPIClient } from './api-client';
 import type {
+  ClientCompiledFirewallRule,
+  ClientDERPRelaySpec,
+  ClientMeshPeerSpec,
   ClientQuotaSnapshot,
   ClientTunnelConfig,
+  DriverType,
   LANPeerDirectoryEntry,
 } from './types';
 
@@ -27,12 +31,15 @@ export interface EnrolledProfile {
 }
 
 /**
- * Normalized public tunnel parameters passed over IPC / JNI to the native WireGuard engine.
+ * Normalized public tunnel parameters passed over IPC / JNI to the native WireGuard / Tailscale Mesh engine.
  */
 export interface PublicTunnelSpec {
   network_id: string;
   network_name: string;
+  driver_type: DriverType;
   config_version: number;
+  topology_hash: string;
+  isolation_mode: 'mesh' | 'isolated';
   addresses: string[];
   dns: string[];
   mtu: number;
@@ -42,22 +49,31 @@ export interface PublicTunnelSpec {
   allowed_ips: string[];
   routed_subnets: string[];
   persistent_keepalive: number;
+  derp_relay: ClientDERPRelaySpec | null;
+  mesh_peers: ClientMeshPeerSpec[];
+  firewall_rules: ClientCompiledFirewallRule[];
 }
 
 export function toPublicTunnelSpec(cfg: ClientTunnelConfig): PublicTunnelSpec {
   return {
     network_id: cfg.network_id,
     network_name: cfg.network_name,
+    driver_type: cfg.driver_type || 'wireguard',
     config_version: cfg.config_version,
+    topology_hash: cfg.topology_hash || '',
+    isolation_mode: cfg.isolation_mode || 'mesh',
     addresses: cfg.interface.addresses,
     dns: cfg.interface.dns ?? [],
     mtu: cfg.interface.mtu || 1420,
-    server_public_key: cfg.gateway.public_key,
+    server_public_key: cfg.gateway.public_key || '',
     preshared_key: cfg.gateway.preshared_key ?? null,
-    endpoint: cfg.gateway.endpoint,
+    endpoint: cfg.gateway.endpoint || '',
     allowed_ips: cfg.gateway.allowed_ips ?? [],
     routed_subnets: cfg.routed_subnets ?? [],
     persistent_keepalive: cfg.gateway.persistent_keepalive || 25,
+    derp_relay: cfg.derp_relay ?? null,
+    mesh_peers: cfg.mesh_peers ?? [],
+    firewall_rules: cfg.firewall_rules ?? [],
   };
 }
 

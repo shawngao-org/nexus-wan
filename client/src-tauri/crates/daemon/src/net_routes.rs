@@ -83,6 +83,7 @@ fn expand_target_routes(
     assigned_prefix: u8,
 ) -> (BTreeSet<String>, bool) {
     let direct_subnet = canonical_ipv4_subnet(assigned_ip, assigned_prefix);
+    let local_phys = detect_local_physical_ipv4_subnets();
     let mut routes = BTreeSet::new();
     let mut needs_exit_bypass = false;
 
@@ -102,11 +103,77 @@ fn expand_target_routes(
             if assigned_prefix < 32 && normalized == direct_subnet {
                 continue;
             }
+            // Prevent self-blackholing if the client is physically connected to the exact LAN subnet being pushed
+            if pfx >= 8 && overlaps_local_physical_lan(ip, pfx, &local_phys) {
+                info!(
+                    cidr = %normalized,
+                    "Skipping pushed subnet route that overlaps local physical NIC subnet"
+                );
+                continue;
+            }
             routes.insert(normalized);
         }
     }
 
     (routes, needs_exit_bypass)
+}
+
+fn overlaps_local_physical_lan(route_ip: Ipv4Addr, route_pfx: u8, local_nics: &[(Ipv4Addr, u8)]) -> bool {
+    let route_mask = if route_pfx == 0 {
+        0
+    } else {
+        (!0u32) << (32 - route_pfx.min(32))
+    };
+    let route_net = u32::from(route_ip) & route_mask;
+    local_nics.iter().any(|&(nic_ip, nic_pfx)| {
+        route_pfx >= nic_pfx && (u32::from(nic_ip) & route_mask) == route_net
+    })
+}
+
+fn detect_local_physical_ipv4_subnets() -> Vec<(Ipv4Addr, u8)> {
+    #[cfg(unix)]
+    {
+        let mut out = Vec::new();
+        unsafe {
+            let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+            if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
+                return out;
+            }
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                let flags = ifa.ifa_flags as i32;
+                let is_up = (flags & libc::IFF_UP) != 0;
+                let is_loop = (flags & libc::IFF_LOOPBACK) != 0;
+                let is_ptp = (flags & libc::IFF_POINTOPOINT) != 0;
+                if is_up && !is_loop && !is_ptp && !ifa.ifa_addr.is_null() && !ifa.ifa_netmask.is_null() {
+                    let name_ok = if !ifa.ifa_name.is_null() {
+                        let cname = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy();
+                        !nexuswan_core::disco_stun::is_virtual_or_bridge_ifname(&cname)
+                    } else {
+                        true
+                    };
+                    if name_ok && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
+                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let mask_sin = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        let mask_u32 = u32::from_be(mask_sin.sin_addr.s_addr);
+                        let pfx = mask_u32.leading_ones() as u8;
+                        if pfx >= 8 && !ip.is_unspecified() && !ip.is_loopback() {
+                            out.push((ip, pfx));
+                        }
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(ifap);
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        Vec::new()
+    }
 }
 
 /// Applies initial AllowedIPs routes, Exit-Node endpoint loop-prevention bypass, and DNS servers.

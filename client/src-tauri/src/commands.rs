@@ -79,6 +79,13 @@ pub async fn tunnel_connect(
     profile_id: String,
     spec: PublicTunnelSpec,
 ) -> Result<DaemonStatusReport, CommandErrorPayload> {
+    let pre_status = query_daemon_status_graceful().await;
+    if !pre_status.running || pre_status.needs_upgrade {
+        install_daemon_elevated()
+            .await
+            .map_err(CommandErrorPayload::from)?;
+    }
+
     let private_key = vault.load_private_key(&profile_id)?;
     let daemon_spec = DaemonTunnelSpec {
         profile_id,
@@ -88,7 +95,8 @@ pub async fn tunnel_connect(
 
     let resp = send_daemon_request(DaemonRequest::Connect(daemon_spec)).await?;
     match resp {
-        DaemonResponse::OkStatus(status) => {
+        DaemonResponse::OkStatus(mut status) => {
+            nexuswan_core::ipc::evaluate_daemon_upgrade_flag(&mut status, env!("CARGO_PKG_VERSION"));
             refresh_tray_state(&app, &status);
             Ok(status)
         }
@@ -113,7 +121,8 @@ pub async fn tunnel_hot_reload(
 
     let resp = send_daemon_request(DaemonRequest::HotReload(daemon_spec)).await?;
     match resp {
-        DaemonResponse::OkStatus(status) => {
+        DaemonResponse::OkStatus(mut status) => {
+            nexuswan_core::ipc::evaluate_daemon_upgrade_flag(&mut status, env!("CARGO_PKG_VERSION"));
             refresh_tray_state(&app, &status);
             Ok(status)
         }

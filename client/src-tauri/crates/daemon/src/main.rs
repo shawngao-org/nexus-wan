@@ -18,6 +18,35 @@ struct CliOptions {
     install_service: bool,
     uninstall_service: bool,
     authorized_uid: Option<u32>,
+    show_help: bool,
+    show_version: bool,
+}
+
+fn print_daemon_help() {
+    println!(
+        "\
+nexuswan-daemon v{ver}
+NexusWAN 特权后台组网守护进程 (托管 WireGuard 与 Tailscale P2P/DERP 隧道、系统路由及开机自连)
+
+用法:
+  nexuswan-daemon [选项]
+
+选项:
+  --install-service       安装并启动系统级后台服务 (systemd / launchd / Windows Service)
+  --uninstall-service     停止隧道并卸载系统级后台服务
+  --authorized-uid <UID>  限制允许访问本地 IPC 套接字的指定 Unix 用户 UID (可选)
+  -h, --help              显示此帮助说明
+  -V, --version           显示守护进程版本号
+
+环境变量与运行路径:
+  RUST_LOG                日志级别控制 (默认 `nexuswan_daemon=info`，调试可设为 `debug`)
+  状态存储目录            Unix: `/var/lib/nexuswan` · Windows: `C:\\ProgramData\\NexusWAN`
+  本地 IPC 通道           Unix: `/var/run/nexuswan-daemon.sock` · Windows: `127.0.0.1:39993`
+
+提示:
+  日常入网、查看状态、切换专网与节点测速请使用命令行客户端 `nexuswan` (执行 `nexuswan --help` 查看详情)。",
+        ver = env!("CARGO_PKG_VERSION")
+    );
 }
 
 fn parse_cli_args() -> CliOptions {
@@ -26,6 +55,8 @@ fn parse_cli_args() -> CliOptions {
     let mut idx = 0;
     while idx < args.len() {
         match args[idx].as_str() {
+            "-h" | "--help" | "help" => opts.show_help = true,
+            "-V" | "--version" => opts.show_version = true,
             "--install-service" => opts.install_service = true,
             "--uninstall-service" => opts.uninstall_service = true,
             "--authorized-uid" => {
@@ -34,7 +65,10 @@ fn parse_cli_args() -> CliOptions {
                     idx += 1;
                 }
             }
-            _ => {}
+            other => {
+                eprintln!("未知参数: {other} (执行 `nexuswan-daemon --help` 查看支持的选项)");
+                std::process::exit(2);
+            }
         }
         idx += 1;
     }
@@ -43,6 +77,16 @@ fn parse_cli_args() -> CliOptions {
 
 #[tokio::main]
 async fn main() {
+    let opts = parse_cli_args();
+    if opts.show_help {
+        print_daemon_help();
+        return;
+    }
+    if opts.show_version {
+        println!("nexuswan-daemon {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -50,8 +94,6 @@ async fn main() {
         )
         .with_target(false)
         .init();
-
-    let opts = parse_cli_args();
 
     if opts.install_service {
         if let Err(err) = install_system_service(opts.authorized_uid) {

@@ -8,7 +8,9 @@ import java.net.InetAddress
 data class PublicTunnelSpecData(
     val networkId: String,
     val networkName: String,
+    val driverType: String,
     val configVersion: Int,
+    val topologyHash: String,
     val addresses: List<String>,
     val dns: List<String>,
     val mtu: Int,
@@ -18,13 +20,28 @@ data class PublicTunnelSpecData(
     val allowedIps: List<String>,
     val persistentKeepalive: Int,
 ) {
-    fun canHotSwapRoutesOnly(other: PublicTunnelSpecData): Boolean {
-        return networkId == other.networkId &&
-            addresses == other.addresses &&
-            mtu == other.mtu &&
+    val isTailscaleMesh: Boolean
+        get() = driverType.equals("headscale", ignoreCase = true) || driverType.equals("tailscale", ignoreCase = true)
+
+    fun canPatchInPlace(other: PublicTunnelSpecData): Boolean {
+        if (networkId != other.networkId ||
+            isTailscaleMesh != other.isTailscaleMesh ||
+            addresses != other.addresses ||
+            mtu != other.mtu
+        ) {
+            return false
+        }
+        return if (isTailscaleMesh) {
+            true
+        } else {
             serverPublicKey == other.serverPublicKey &&
-            presharedKey == other.presharedKey &&
-            endpoint == other.endpoint
+                presharedKey == other.presharedKey &&
+                endpoint == other.endpoint
+        }
+    }
+
+    fun needsTunSwap(other: PublicTunnelSpecData): Boolean {
+        return allowedIps != other.allowedIps || dns != other.dns
     }
 
     companion object {
@@ -33,7 +50,9 @@ data class PublicTunnelSpecData(
             return PublicTunnelSpecData(
                 networkId = obj.optString("network_id", ""),
                 networkName = obj.optString("network_name", "NexusWAN"),
+                driverType = obj.optString("driver_type", "wireguard").trim().ifEmpty { "wireguard" },
                 configVersion = obj.optInt("config_version", 1),
+                topologyHash = obj.optString("topology_hash", ""),
                 addresses = jsonArrayToStrings(obj.optJSONArray("addresses")),
                 dns = jsonArrayToStrings(obj.optJSONArray("dns")),
                 mtu = obj.optInt("mtu", 1420).coerceIn(1280, 1500),
@@ -84,7 +103,6 @@ fun parseIpv4Cidr(raw: String): CidrV4? {
     val netInt = ipInt and mask
     val netStr = "${(netInt shr 24) and 0xFF}.${(netInt shr 16) and 0xFF}.${(netInt shr 8) and 0xFF}.${netInt and 0xFF}"
 
-    // Validate with InetAddress to ensure canonical IPv4 literal
     val parsed = InetAddress.getByName(ipPart)
     if (parsed !is Inet4Address) return null
 

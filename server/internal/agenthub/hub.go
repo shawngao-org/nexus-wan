@@ -67,8 +67,9 @@ type Hub struct {
 	webhooks    *engine.WebhookDispatcher
 	log         *slog.Logger
 
-	mu       sync.RWMutex
-	sessions map[string]*agentSession
+	mu              sync.RWMutex
+	sessions        map[string]*agentSession
+	changeListeners []func(ctx context.Context, nodeID string)
 }
 
 func NewHub(
@@ -116,6 +117,17 @@ func (h *Hub) DisconnectNode(nodeID string) {
 	}
 }
 
+// AddNodeConfigChangeListener registers a hook invoked whenever a node's networks, peers, routes,
+// firewall policies, or user quotas change (used by the embedded Tailscale ts2021 coordinator).
+func (h *Hub) AddNodeConfigChangeListener(fn func(ctx context.Context, nodeID string)) {
+	if fn == nil {
+		return
+	}
+	h.mu.Lock()
+	h.changeListeners = append(h.changeListeners, fn)
+	h.mu.Unlock()
+}
+
 // NotifyNodeConfigChanged increments the node's desired revision and pushes the updated DesiredNodeState in <1s if online.
 func (h *Hub) NotifyNodeConfigChanged(ctx context.Context, nodeID string) {
 	if nodeID == "" {
@@ -126,6 +138,14 @@ func (h *Hub) NotifyNodeConfigChanged(ctx context.Context, nodeID string) {
 		return
 	}
 	h.pushDesiredStateToConnectedAgent(ctx, nodeID, protocol.MsgServerDesiredSync)
+
+	h.mu.RLock()
+	listeners := make([]func(context.Context, string), len(h.changeListeners))
+	copy(listeners, h.changeListeners)
+	h.mu.RUnlock()
+	for _, fn := range listeners {
+		fn(ctx, nodeID)
+	}
 }
 
 // ForceReconcileNode pushes an immediate full reconciliation command to the connected Edge Agent.
@@ -553,7 +573,12 @@ func (h *Hub) CompileDesiredNodeState(ctx context.Context, nodeID string) (*prot
 			})
 		}
 
-		fwSpecs := h.compileFirewallRuleSpecs(ctx, net.CIDRv4, activePeers, fwRules)
+		fwSpecs := h.CompileFirewallRuleSpecs(ctx, net.CIDRv4, activePeers, fwRules)
+
+		var derpCertPEM, derpKeyPEM string
+		if net.DriverType == protocol.DriverHeadscale {
+			derpCertPEM, derpKeyPEM = h.ensureNetworkDERPCert(ctx, net, node.PublicHost)
+		}
 
 		netSpecs = append(netSpecs, protocol.DesiredNetworkSpec{
 			NetworkID:        net.ID,
@@ -569,6 +594,8 @@ func (h *Hub) CompileDesiredNodeState(ctx context.Context, nodeID string) (*prot
 			EnableNATExit:    net.EnableNATExit,
 			ServerPublicKey:  net.ServerPublicKey,
 			ServerPrivateKey: serverPrivKey,
+			DERPTLSCertPEM:   derpCertPEM,
+			DERPTLSKeyPEM:    derpKeyPEM,
 			Peers:            peerSpecs,
 			Routes:           routeSpecs,
 			FirewallRules:    fwSpecs,
@@ -583,8 +610,8 @@ func (h *Hub) CompileDesiredNodeState(ctx context.Context, nodeID string) (*prot
 	}, nil
 }
 
-// compileFirewallRuleSpecs translates high-level selectors (all, group:<id>, user:<id>, peer:<id>, CIDR) into concrete IPv4 CIDRs.
-func (h *Hub) compileFirewallRuleSpecs(
+// CompileFirewallRuleSpecs translates high-level selectors (all, group:<id>, user:<id>, peer:<id>, CIDR) into concrete IPv4 CIDRs.
+func (h *Hub) CompileFirewallRuleSpecs(
 	ctx context.Context,
 	networkCIDR string,
 	activePeers []model.Peer,
@@ -674,4 +701,48 @@ func maxInt64(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+// ensureNetworkDERPCert loads (or lazily generates/renews) the self-signed DERP TLS keypair for a Tailscale network.
+func (h *Hub) ensureNetworkDERPCert(ctx context.Context, netModel *model.Network, fallbackHost string) (certPEM, keyPEM string) {
+	meta := netModel.DriverMeta.Data
+	if meta == nil {
+		meta = make(map[string]any)
+	}
+	endpoint := strings.TrimSpace(netModel.PublicEndpoint)
+	if endpoint == "" {
+		endpoint = fallbackHost
+	}
+
+	existingCert, _ := meta["derp_cert_pem"].(string)
+	existingKeyEnc, _ := meta["derp_key_enc"].(string)
+	if existingCert != "" && existingKeyEnc != "" {
+		if shaHex, expAt, err := crypto.ParseDERPCertInfo(existingCert); err == nil && time.Until(expAt) > 30*24*time.Hour {
+			if decKey, decErr := h.vault.DecryptWithAAD(existingKeyEnc, "derp:"+netModel.ID); decErr == nil && decKey != "" {
+				if meta["derp_cert_sha256"] != shaHex {
+					meta["derp_cert_sha256"] = shaHex
+					netModel.DriverMeta = model.NewJSONB(meta)
+					_ = h.networkRepo.Save(ctx, netModel)
+				}
+				return existingCert, decKey
+			}
+		}
+	}
+
+	newCert, newKey, shaHex, _, err := crypto.GenerateSelfSignedDERPCert(endpoint)
+	if err != nil {
+		h.log.Error("generate network DERP TLS cert failed", slog.String("network_id", netModel.ID), slog.Any("error", err))
+		return "", ""
+	}
+	keyEnc, err := h.vault.EncryptWithAAD(newKey, "derp:"+netModel.ID)
+	if err != nil {
+		h.log.Error("encrypt network DERP TLS key failed", slog.String("network_id", netModel.ID), slog.Any("error", err))
+		return "", ""
+	}
+	meta["derp_cert_pem"] = newCert
+	meta["derp_key_enc"] = keyEnc
+	meta["derp_cert_sha256"] = shaHex
+	netModel.DriverMeta = model.NewJSONB(meta)
+	_ = h.networkRepo.Save(ctx, netModel)
+	return newCert, newKey
 }

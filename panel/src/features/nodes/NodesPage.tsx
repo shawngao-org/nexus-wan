@@ -371,6 +371,9 @@ export function NodesPage() {
                         </Badge>
                       )}
                       {caps?.nftables_ready && <Badge tone="success">nftables</Badge>}
+                      {caps?.supported_drivers?.includes('headscale') && (
+                        <Badge tone="accent">DERP/STUN</Badge>
+                      )}
                     </div>
 
                     <span className="font-mono text-zinc-500">

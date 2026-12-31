@@ -3,6 +3,7 @@ package handler
 import (
 	"log/slog"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/nexuswan/nexuswan/server/internal/middleware"
@@ -280,7 +281,22 @@ func (h *NetworkHandler) ClientTunnelSync(c *gin.Context) {
 			tunnelActive = &parsed
 		}
 	}
-	res, err := h.networkSvc.SyncClientTunnel(c.Request.Context(), c.GetHeader("X-Device-Token"), currVer, tunnelActive)
+	var endpoints []string
+	if rawEPs := strings.TrimSpace(c.Query("endpoints")); rawEPs != "" {
+		for _, part := range strings.Split(rawEPs, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				endpoints = append(endpoints, trimmed)
+			}
+		}
+	}
+	res, err := h.networkSvc.SyncClientTunnel(c.Request.Context(), c.GetHeader("X-Device-Token"), service.ClientSyncOptions{
+		CurrentVersion: currVer,
+		TopologyHash:   strings.TrimSpace(c.Query("topology_hash")),
+		TunnelActive:   tunnelActive,
+		DiscoKey:       strings.TrimSpace(c.Query("disco_key")),
+		Endpoints:      endpoints,
+		ClientIP:       c.ClientIP(),
+	})
 	if err != nil {
 		response.Fail(c, err, h.log)
 		return
@@ -294,4 +310,69 @@ func (h *NetworkHandler) ClientTunnelDisconnect(c *gin.Context) {
 		return
 	}
 	response.OK(c, gin.H{"disconnected": true})
+}
+
+// --- Official Tailscale ts2021 Control Protocol & Interactive Auth ---
+
+func (h *NetworkHandler) TailscaleKey(c *gin.Context) {
+	coord := h.networkSvc.TailscaleCoordinator()
+	if coord == nil {
+		c.String(503, "tailscale control plane not initialized")
+		return
+	}
+	coord.ServeKey(c.Writer, c.Request)
+}
+
+type immediateWriteHeaderResponseWriter struct {
+	gin.ResponseWriter
+}
+
+func (w immediateWriteHeaderResponseWriter) WriteHeader(code int) {
+	w.ResponseWriter.WriteHeader(code)
+	w.ResponseWriter.WriteHeaderNow()
+}
+
+func (h *NetworkHandler) TailscaleNoiseUpgrade(c *gin.Context) {
+	coord := h.networkSvc.TailscaleCoordinator()
+	if coord == nil {
+		c.String(503, "tailscale control plane not initialized")
+		return
+	}
+	coord.ServeNoiseUpgrade(immediateWriteHeaderResponseWriter{c.Writer}, c.Request, c.ClientIP())
+}
+
+func (h *NetworkHandler) CreateTailscalePreAuthKey(c *gin.Context) {
+	var req service.CreateEnrollTokenInput
+	_ = c.ShouldBindJSON(&req)
+	actor := middleware.CurrentActor(c)
+	res, err := h.networkSvc.CreateTailscalePreAuthKey(c.Request.Context(), actor, c.Param("network_id"), req)
+	if err != nil {
+		response.Fail(c, err, h.log)
+		return
+	}
+	response.Created(c, res)
+}
+
+func (h *NetworkHandler) GetTailscaleAuthTicket(c *gin.Context) {
+	actor := middleware.CurrentActor(c)
+	res, err := h.networkSvc.GetTailscaleAuthTicket(c.Request.Context(), actor, c.Param("ticket"))
+	if err != nil {
+		response.Fail(c, err, h.log)
+		return
+	}
+	response.OK(c, res)
+}
+
+func (h *NetworkHandler) ApproveTailscaleAuthTicket(c *gin.Context) {
+	var req service.ApproveTailscaleTicketInput
+	if !response.BindJSON(c, &req, h.log) {
+		return
+	}
+	actor := middleware.CurrentActor(c)
+	res, err := h.networkSvc.ApproveTailscaleAuthTicket(c.Request.Context(), actor, c.Param("ticket"), req)
+	if err != nil {
+		response.Fail(c, err, h.log)
+		return
+	}
+	response.OK(c, res)
 }

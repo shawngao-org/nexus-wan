@@ -256,6 +256,7 @@ type Network struct {
 const (
 	ClientModeTauriManaged = "tauri_managed"
 	ClientModeStandardWG   = "standard_wg"
+	ClientModeTailscale    = "tailscale"
 
 	PeerStatusActive           = "active"
 	PeerStatusSuspendedQuota   = "suspended_quota"
@@ -270,20 +271,21 @@ type Peer struct {
 	Name            string     `gorm:"size:128;not null" json:"name"`
 	ClientMode      string     `gorm:"size:24;not null;default:'standard_wg'" json:"client_mode"`
 	DeviceOS        string     `gorm:"size:32;not null;default:'unknown'" json:"device_os"`
-	PublicKey       string     `gorm:"size:64;not null;uniqueIndex:idx_net_pubkey" json:"public_key"`
-	PresharedKeyEnc string     `gorm:"type:text" json:"-"`
-	AssignedIPv4    string     `gorm:"column:assigned_ipv4;size:32;not null;uniqueIndex:idx_net_ipv4" json:"assigned_ip_v4"`
-	TCClassMinor    int        `gorm:"not null;uniqueIndex:idx_net_tcminor" json:"tc_class_minor"`
-	RateUpKbps      *int       `json:"rate_up_kbps,omitempty"`   // nil = inherit UserQuota.DefaultUpKbps
-	RateDownKbps    *int       `json:"rate_down_kbps,omitempty"` // nil = inherit UserQuota.DefaultDownKbps
-	DeviceTokenHash *string    `gorm:"size:64;uniqueIndex" json:"-"`
-	TotalRxBytes    int64      `gorm:"not null;default:0" json:"total_rx_bytes"`
-	TotalTxBytes    int64      `gorm:"not null;default:0" json:"total_tx_bytes"`
-	LastEndpoint    string     `gorm:"size:128" json:"last_endpoint,omitempty"`
-	LastHandshakeAt *time.Time `json:"last_handshake_at,omitempty"`
-	DisconnectedAt  *time.Time `gorm:"column:disconnected_at" json:"disconnected_at,omitempty"`
-	Status          string     `gorm:"size:32;not null;default:'active';index" json:"status"`
-	ConfigVersion   int        `gorm:"not null;default:1" json:"config_version"`
+	PublicKey       string                `gorm:"size:64;not null;uniqueIndex:idx_net_pubkey;index" json:"public_key"`
+	PresharedKeyEnc string                `gorm:"type:text" json:"-"`
+	AssignedIPv4    string                `gorm:"column:assigned_ipv4;size:32;not null;uniqueIndex:idx_net_ipv4" json:"assigned_ip_v4"`
+	TCClassMinor    int                   `gorm:"not null;uniqueIndex:idx_net_tcminor" json:"tc_class_minor"`
+	RateUpKbps      *int                  `json:"rate_up_kbps,omitempty"`   // nil = inherit UserQuota.DefaultUpKbps
+	RateDownKbps    *int                  `json:"rate_down_kbps,omitempty"` // nil = inherit UserQuota.DefaultDownKbps
+	DeviceTokenHash *string               `gorm:"size:64;uniqueIndex" json:"-"`
+	TotalRxBytes    int64                 `gorm:"not null;default:0" json:"total_rx_bytes"`
+	TotalTxBytes    int64                 `gorm:"not null;default:0" json:"total_tx_bytes"`
+	LastEndpoint    string                `gorm:"size:128" json:"last_endpoint,omitempty"`
+	LastHandshakeAt *time.Time            `json:"last_handshake_at,omitempty"`
+	DisconnectedAt  *time.Time            `gorm:"column:disconnected_at" json:"disconnected_at,omitempty"`
+	PeerMeta        JSONB[map[string]any] `gorm:"column:peer_meta;type:jsonb" json:"peer_meta,omitempty"`
+	Status          string                `gorm:"size:32;not null;default:'active';index" json:"status"`
+	ConfigVersion   int                   `gorm:"not null;default:1" json:"config_version"`
 }
 
 const PeerHandshakeOnlineWindow = 3 * time.Minute
@@ -309,6 +311,8 @@ type EnrollToken struct {
 	UserID        string     `gorm:"type:uuid;not null;index" json:"user_id"`
 	TokenHash     string     `gorm:"size:64;not null;uniqueIndex" json:"-"`
 	SuggestedName string     `gorm:"size:128" json:"suggested_name,omitempty"`
+	Reusable      bool       `gorm:"not null;default:false" json:"reusable"`
+	UsedCount     int        `gorm:"not null;default:0" json:"used_count"`
 	ExpiresAt     time.Time  `gorm:"not null;index" json:"expires_at"`
 	UsedPeerID    *string    `gorm:"type:uuid" json:"used_peer_id,omitempty"`
 	UsedAt        *time.Time `json:"used_at,omitempty"`

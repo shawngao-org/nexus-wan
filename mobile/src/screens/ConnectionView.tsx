@@ -12,6 +12,7 @@ import {
 } from 'react-native';
 import {
   formatBytes,
+  formatDriverBadge,
   formatDurationClock,
   formatThroughputBps,
   type EnrolledProfile,
@@ -181,6 +182,10 @@ export function ConnectionView({
             >
               {profile.config.network_name}
             </Text>
+            <StatusBadge
+              label={formatDriverBadge(profile.config.driver_type)}
+              tone={profile.config.driver_type === 'headscale' ? 'accent' : 'neutral'}
+            />
             <StatusBadge
               label={`v${profile.config.config_version}`}
               tone={isConnected ? 'success' : 'neutral'}
@@ -496,10 +501,18 @@ export function ConnectionView({
         <View style={[styles.kvRow, { borderTopColor: colors.borderSubtle }]}>
           <View style={styles.kvLabelGroup}>
             <Icon name="globe" size={14} color={colors.textMuted} />
-            <Text style={{ fontSize: 12.5, color: colors.textMuted }}>网关入口</Text>
+            <Text style={{ fontSize: 12.5, color: colors.textMuted }}>
+              {profile.config.driver_type === 'headscale' ? 'DERP 中继 / P2P' : '网关入口'}
+            </Text>
           </View>
           <Text style={[styles.kvMono, { color: colors.text }]}>
-            {profile.config.gateway.endpoint}
+            {profile.config.driver_type === 'headscale'
+              ? `${profile.config.derp_relay?.endpoint || profile.config.gateway.endpoint}${
+                  isConnected
+                    ? ` · P2P ${metrics.p2p_direct_peers ?? 0} 台`
+                    : ''
+                }`
+              : profile.config.gateway.endpoint}
           </Text>
         </View>
 

@@ -1,4 +1,15 @@
-import type { TunnelTemplate } from './types';
+import type { DriverType, PeerClientMode, TunnelTemplate } from './types';
+
+export function formatDriverBadge(driverType?: DriverType | string): string {
+  if (driverType === 'headscale') return 'TAILSCALE';
+  return (driverType || 'wireguard').toUpperCase();
+}
+
+export function formatClientModeLabel(mode?: PeerClientMode | string): string {
+  if (mode === 'tauri_managed') return '客户端托管';
+  if (mode === 'tailscale') return 'Tailscale 官方端';
+  return '标准配置';
+}
 
 const BYTE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'] as const;
 
@@ -124,6 +135,7 @@ export function buildAgentDeploySnippets(params: {
     '  --sysctl net.ipv4.ip_forward=1 \\',
     '  --sysctl net.ipv4.conf.all.src_valid_mark=1 \\',
     `  -p ${ports}:${ports}/udp \\`,
+    `  -p ${ports}:${ports}/tcp \\`,
     '  -v nexuswan_agent_state:/var/lib/nexuswan-agent \\',
     `  -e NEXUS_SERVER_URL=${JSON.stringify(streamUrl)} \\`,
     `  -e NEXUS_NODE_TOKEN=${JSON.stringify(params.nodeToken)} \\`,
@@ -145,6 +157,7 @@ export function buildAgentDeploySnippets(params: {
     '      - net.ipv4.conf.all.src_valid_mark=1',
     '    ports:',
     `      - "${ports}:${ports}/udp"`,
+    `      - "${ports}:${ports}/tcp"`,
     '    volumes:',
     '      - agent_state:/var/lib/nexuswan-agent',
     '    environment:',

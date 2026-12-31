@@ -96,6 +96,8 @@ function MobileWorkspace() {
 
   const vpnStatusRef = useRef<VpnStatusReport>(vpnStatus);
   vpnStatusRef.current = vpnStatus;
+  const metricsRef = useRef<TunnelLiveMetrics>(metrics);
+  metricsRef.current = metrics;
 
   const isCurrentConnected = Boolean(
     vpnStatus.connected &&
@@ -176,10 +178,23 @@ function MobileWorkspace() {
           typeof overrideConnected === 'boolean'
             ? overrideConnected
             : Boolean(liveVpn.connected && liveVpn.active_profile_id === target.profile_id);
-        const res = await api.syncClientTunnel(target.device_token, queryVer, isTunnelActive);
+        const isMesh = target.config.driver_type === 'headscale';
+        const res = await api.syncClientTunnel(
+          target.device_token,
+          queryVer,
+          isTunnelActive,
+          isMesh
+            ? {
+                topologyHash: manual ? undefined : target.config.topology_hash,
+                discoKey: isTunnelActive ? metricsRef.current.disco_public_key ?? undefined : undefined,
+                endpoints: isTunnelActive ? metricsRef.current.discovered_endpoints : undefined,
+              }
+            : undefined,
+        );
 
         let nextConfig = target.config;
         let configChanged = false;
+        let topologyChanged = false;
         if (!res.up_to_date && res.config) {
           configChanged =
             res.config.config_version !== target.config.config_version ||
@@ -187,6 +202,8 @@ function MobileWorkspace() {
               JSON.stringify(target.config.gateway.allowed_ips) ||
             JSON.stringify(res.config.interface.dns) !==
               JSON.stringify(target.config.interface.dns);
+          topologyChanged =
+            (res.config.topology_hash || '') !== (target.config.topology_hash || '');
           nextConfig = res.config;
         }
 
@@ -221,7 +238,7 @@ function MobileWorkspace() {
         }
 
         if (
-          configChanged &&
+          (configChanged || topologyChanged) &&
           vpnStatus.connected &&
           vpnStatus.active_profile_id === target.profile_id
         ) {
@@ -230,7 +247,9 @@ function MobileWorkspace() {
             toPublicTunnelSpec(nextConfig),
           );
           setVpnStatus(st);
-          toast.success(`路由配置已热更新至 v${nextConfig.config_version}`);
+          if (configChanged) {
+            toast.success(`路由配置已热更新至 v${nextConfig.config_version}`);
+          }
         } else if (manual) {
           toast.success('已同步最新路由与节点状态');
         }
@@ -350,6 +369,11 @@ function MobileWorkspace() {
         if (st.connected) {
           toast.success(`已连接至「${activeProfile.config.network_name}」`);
           void syncProfile(activeProfile, false, true);
+          if (activeProfile.config.driver_type === 'headscale') {
+            setTimeout(() => {
+              void syncProfile(activeProfile, false, true);
+            }, 1500);
+          }
         }
       }
     } catch (err) {

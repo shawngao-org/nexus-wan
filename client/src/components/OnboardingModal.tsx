@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ClipboardPaste, KeyRound, Network as NetworkIcon, UserCheck } from 'lucide-react';
-import { NexusAPIError, type Network } from '@nexuswan/shared';
+import { formatDriverBadge, NexusAPIError, type Network } from '@nexuswan/shared';
 import { Badge, Button, Input, Modal, StatusDot, Tabs, useToast } from '@nexuswan/ui';
 import {
   createScopedApiClient,
@@ -189,16 +189,18 @@ export function OnboardingModal({
       const auth = await loginClient.login(username.trim(), password, mfaCode.trim() || undefined);
       const authedClient = createScopedApiClient(normalizedServer, auth.access_token);
       const list = await authedClient.listNetworks();
-      const wgNetworks = list.filter((n) => n.driver_type === 'wireguard' && n.status === 'active');
+      const eligibleNetworks = list.filter(
+        (n) => (n.driver_type === 'wireguard' || n.driver_type === 'headscale') && n.status === 'active',
+      );
 
       setMfaRequired(false);
       setMfaCode('');
       setSessionToken(auth.access_token);
-      setNetworks(wgNetworks);
-      if (wgNetworks.length > 0) {
-        setSelectedNetworkId(wgNetworks[0].id);
+      setNetworks(eligibleNetworks);
+      if (eligibleNetworks.length > 0) {
+        setSelectedNetworkId(eligibleNetworks[0].id);
       } else {
-        toast.info('当前账号暂无可直连的活跃 WireGuard 专网');
+        toast.info('当前账号暂无可直连的活跃虚拟专网');
       }
     } catch (err) {
       if (err instanceof NexusAPIError && err.code === 'MFA_REQUIRED') {
@@ -277,7 +279,7 @@ export function OnboardingModal({
                 type="text"
                 value={rawTokenInput}
                 onChange={(e) => handleTokenTextChange(e.target.value)}
-                placeholder="粘贴 nexuswan://... 或 nxw_et_..."
+                placeholder="粘贴 nexuswan://... 或 nxwe_... / nxwts_..."
                 className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-zinc-800 dark:bg-zinc-950/80 dark:text-zinc-100"
               />
             </div>
@@ -404,6 +406,9 @@ export function OnboardingModal({
                           <span className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
                             {net.name}
                           </span>
+                          <Badge tone={net.driver_type === 'headscale' ? 'accent' : 'neutral'}>
+                            {formatDriverBadge(net.driver_type)}
+                          </Badge>
                           <Badge tone="neutral">{net.cidr_v4}</Badge>
                         </div>
                         <p className="text-xs text-zinc-500 dark:text-zinc-400">

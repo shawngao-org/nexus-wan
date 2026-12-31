@@ -51,7 +51,7 @@ func WireGuardCapabilities() Capabilities {
 func HeadscaleCapabilities() Capabilities {
 	return Capabilities{
 		RateLimit:        false,
-		TrafficQuota:     false,
+		TrafficQuota:     true,
 		DeviceQuota:      true,
 		RouteManagement:  true,
 		RelayManagement:  true,
@@ -66,7 +66,7 @@ func CapabilitiesForDriver(dt DriverType) (Capabilities, bool) {
 	case DriverWireGuard:
 		return WireGuardCapabilities(), true
 	case DriverHeadscale:
-		return HeadscaleCapabilities(), false
+		return HeadscaleCapabilities(), true
 	default:
 		return Capabilities{}, false
 	}
@@ -76,18 +76,20 @@ func DefaultDriverDescriptors() []DriverDescriptor {
 	return []DriverDescriptor{
 		{
 			Type:           DriverWireGuard,
-			DisplayName:    "WireGuard (Kernel Netlink / Userspace Fallback)",
+			DisplayName:    "WireGuard (网关星型转发 + 带宽限速)",
 			Enabled:        true,
 			RuntimeBackend: "kernel_or_userspace_auto",
 			QoSBackend:     "tc_htb_ifb_or_police",
 			Capabilities:   WireGuardCapabilities(),
 		},
 		{
-			Type:         DriverHeadscale,
-			DisplayName:  "Tailscale / Headscale Mesh (Phase 2 Roadmap)",
-			Enabled:      false,
-			Roadmap:      true,
-			Capabilities: HeadscaleCapabilities(),
+			Type:           DriverHeadscale,
+			DisplayName:    "Tailscale (P2P 异地直连 + 自建 DERP 中继)",
+			Enabled:        true,
+			Roadmap:        false,
+			RuntimeBackend: "ts2021_noise_derp",
+			QoSBackend:     "none",
+			Capabilities:   HeadscaleCapabilities(),
 		},
 	}
 }
@@ -220,6 +222,8 @@ type DesiredNetworkSpec struct {
 	EnableNATExit    bool                      `json:"enable_nat_exit"`
 	ServerPublicKey  string                    `json:"server_public_key"`
 	ServerPrivateKey string                    `json:"server_private_key"`
+	DERPTLSCertPEM   string                    `json:"derp_tls_cert_pem,omitempty"`
+	DERPTLSKeyPEM    string                    `json:"derp_tls_key_pem,omitempty"`
 	Peers            []DesiredPeerSpec         `json:"peers"`
 	Routes           []DesiredRouteSpec        `json:"routes"`
 	FirewallRules    []DesiredFirewallRuleSpec `json:"firewall_rules"`

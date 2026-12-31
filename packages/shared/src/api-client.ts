@@ -35,6 +35,9 @@ import type {
   StandardPeerCreatedResult,
   SystemSettings,
   TOTPSetupPayload,
+  TailscaleAuthApproveResult,
+  TailscaleAuthTicketView,
+  TailscalePreAuthKeyResult,
   TrafficHourlyPoint,
   UserGroup,
   UserQuota,
@@ -352,6 +355,7 @@ export class NexusAPIClient {
     mtu?: number;
     isolation_mode?: 'mesh' | 'isolated';
     enable_nat_exit?: boolean;
+    driver_meta?: Record<string, unknown>;
   }) {
     return this.request<Network>('POST', '/api/v1/networks', payload);
   }
@@ -390,6 +394,29 @@ export class NexusAPIClient {
 
   public createEnrollToken(networkId: string, payload?: { suggested_name?: string; owner_user_id?: string; ttl_minutes?: number }) {
     return this.request<EnrollTokenCreatedResult>('POST', `/api/v1/networks/${networkId}/peers/enroll-token`, payload || {});
+  }
+
+  public createTailscalePreAuthKey(
+    networkId: string,
+    payload?: { suggested_name?: string; owner_user_id?: string; ttl_minutes?: number; reusable?: boolean },
+  ) {
+    return this.request<TailscalePreAuthKeyResult>(
+      'POST',
+      `/api/v1/networks/${networkId}/tailscale/preauth-keys`,
+      payload || {},
+    );
+  }
+
+  public getTailscaleAuthTicket(ticketId: string) {
+    return this.request<TailscaleAuthTicketView>('GET', `/api/v1/tailscale/auth/${encodeURIComponent(ticketId)}`);
+  }
+
+  public approveTailscaleAuthTicket(ticketId: string, payload: { network_id: string; device_name?: string }) {
+    return this.request<TailscaleAuthApproveResult>(
+      'POST',
+      `/api/v1/tailscale/auth/${encodeURIComponent(ticketId)}/approve`,
+      payload,
+    );
   }
 
   public updatePeer(peerId: string, payload: {
@@ -595,10 +622,24 @@ export class NexusAPIClient {
     return this.request<ClientEnrollResult>('POST', `/api/v1/client/networks/${networkId}/register`, payload);
   }
 
-  public syncClientTunnel(deviceToken: string, currentVersion: number, tunnelActive?: boolean) {
+  public syncClientTunnel(
+    deviceToken: string,
+    currentVersion: number,
+    tunnelActive?: boolean,
+    meshSync?: { topologyHash?: string; discoKey?: string; endpoints?: string[] },
+  ) {
     const qs = new URLSearchParams({ current_version: String(currentVersion) });
     if (typeof tunnelActive === 'boolean') {
       qs.set('tunnel_active', tunnelActive ? 'true' : 'false');
+    }
+    if (meshSync?.topologyHash) {
+      qs.set('topology_hash', meshSync.topologyHash);
+    }
+    if (meshSync?.discoKey) {
+      qs.set('disco_key', meshSync.discoKey);
+    }
+    if (meshSync?.endpoints && meshSync.endpoints.length > 0) {
+      qs.set('endpoints', meshSync.endpoints.join(','));
     }
     return this.request<ClientSyncResult>(
       'GET',

@@ -86,17 +86,14 @@ class NexusWanVpnService : VpnService() {
                 promoteForeground(spec.networkName, primaryCidr.address)
 
                 val detachedTunFd = establishTunFd(spec, primaryCidr)
-                val handle = NativeWireGuard.nativeStartTunnel(
+                val handle = NativeWireGuard.nativeStartTunnelSpec(
                     this,
                     detachedTunFd,
                     privateKey,
-                    spec.serverPublicKey,
-                    spec.presharedKey,
-                    spec.endpoint,
-                    spec.persistentKeepalive,
+                    specJson,
                 )
                 if (handle == 0L) {
-                    throw IllegalStateException("启动 WireGuard 数据面核心失败")
+                    throw IllegalStateException("启动隧道加密数据面核心失败")
                 }
 
                 nativeHandle = handle
@@ -136,12 +133,18 @@ class NexusWanVpnService : VpnService() {
 
             try {
                 val nextSpec = PublicTunnelSpecData.fromJson(specJson)
-                if (prevSpec.canHotSwapRoutesOnly(nextSpec)) {
+                if (prevSpec.canPatchInPlace(nextSpec)) {
                     val primaryCidr = nextSpec.addresses.firstOrNull()?.let { parseIpv4Cidr(it) }
                         ?: throw IllegalArgumentException("热更新配置缺少有效的虚拟 IPv4 地址")
-                    val newTunFd = establishTunFd(nextSpec, primaryCidr)
-                    val swapped = NativeWireGuard.nativeSwapTunFd(activeHandle, newTunFd)
-                    if (swapped) {
+                    var tunOk = true
+                    if (prevSpec.needsTunSwap(nextSpec)) {
+                        val newTunFd = establishTunFd(nextSpec, primaryCidr)
+                        tunOk = NativeWireGuard.nativeSwapTunFd(activeHandle, newTunFd)
+                    }
+                    if (tunOk) {
+                        if (nextSpec.isTailscaleMesh) {
+                            NativeWireGuard.nativeUpdateTopology(activeHandle, specJson)
+                        }
                         currentSpec = nextSpec
                         promoteForeground(nextSpec.networkName, primaryCidr.address)
                         updateSnapshot(snap.copy(activeNetworkName = nextSpec.networkName, lastError = null))

@@ -302,12 +302,14 @@ export interface Network {
 
 export type PeerStatus = 'active' | 'suspended_quota' | 'suspended_expired' | 'disabled';
 
+export type PeerClientMode = 'tauri_managed' | 'standard_wg' | 'tailscale';
+
 export interface Peer {
   id: string;
   network_id: string;
   user_id: string;
   name: string;
-  client_mode: 'tauri_managed' | 'standard_wg';
+  client_mode: PeerClientMode;
   device_os: string;
   public_key: string;
   assigned_ip_v4: string;
@@ -323,6 +325,7 @@ export interface Peer {
   online: boolean;
   last_endpoint?: string;
   last_handshake_at?: string | null;
+  peer_meta?: Record<string, unknown>;
   status: PeerStatus;
   config_version: number;
   created_at: string;
@@ -353,6 +356,48 @@ export interface EnrollTokenCreatedResult {
   network_id: string;
   network_name: string;
   expires_at: string;
+}
+
+export interface TailscalePreAuthKeyResult {
+  auth_key: string;
+  enroll_uri: string;
+  login_server_url: string;
+  cli_command: string;
+  interactive_cmd: string;
+  network_id: string;
+  network_name: string;
+  reusable: boolean;
+  expires_at: string;
+}
+
+export interface TailscaleEligibleNetwork {
+  id: string;
+  name: string;
+  cidr_v4: string;
+  public_endpoint: string;
+  isolation_mode: string;
+}
+
+export interface TailscaleAuthTicketView {
+  ticket_id: string;
+  hostname: string;
+  device_os: string;
+  os_version: string;
+  public_key: string;
+  client_ip: string;
+  approved: boolean;
+  approved_network_name?: string;
+  approved_ip_v4?: string;
+  expires_at: string;
+  eligible_networks: TailscaleEligibleNetwork[];
+}
+
+export interface TailscaleAuthApproveResult {
+  peer_id: string;
+  network_id: string;
+  network_name: string;
+  assigned_ip_v4: string;
+  device_name: string;
 }
 
 export interface TrafficHourlyPoint {
@@ -524,11 +569,44 @@ export interface ClientDownloadsUpdatePayload {
 
 // --- Tauri Desktop Client Protocol ---
 
+export interface ClientDERPRelaySpec {
+  endpoint: string;
+  cert_sha256?: string;
+  server_public_key: string;
+}
+
+export interface ClientMeshPeerSpec {
+  peer_id: string;
+  name: string;
+  public_key: string;
+  disco_key?: string;
+  assigned_ip_v4: string;
+  allowed_ips: string[];
+  endpoints?: string[];
+  online: boolean;
+}
+
+export interface ClientCompiledFirewallRule {
+  rule_id: string;
+  priority: number;
+  action: 'allow' | 'drop';
+  src_cidrs: string[];
+  dst_cidrs: string[];
+  protocol: 'all' | 'tcp' | 'udp' | 'icmp';
+  port_range?: string;
+}
+
 export interface ClientTunnelConfig {
   config_version: number;
+  topology_hash?: string;
+  driver_type?: DriverType;
+  isolation_mode?: 'mesh' | 'isolated';
   network_id: string;
   network_name: string;
   routed_subnets?: string[];
+  derp_relay?: ClientDERPRelaySpec;
+  mesh_peers?: ClientMeshPeerSpec[];
+  firewall_rules?: ClientCompiledFirewallRule[];
   interface: {
     addresses: string[];
     dns: string[];
@@ -571,6 +649,7 @@ export interface ClientEnrollResult {
 export interface ClientSyncResult {
   up_to_date: boolean;
   config_version: number;
+  topology_hash?: string;
   config?: ClientTunnelConfig;
   quota_snapshot: ClientQuotaSnapshot;
   lan_peers: LANPeerDirectoryEntry[];

@@ -334,11 +334,12 @@ func (s *NodeService) buildDeployCommands(ctx context.Context, nodeName, plainTo
 			"  --sysctl net.ipv4.ip_forward=1 \\\n"+
 			"  --sysctl net.ipv4.conf.all.src_valid_mark=1 \\\n"+
 			"  -p %s:%s/udp \\\n"+
+			"  -p %s:%s/tcp \\\n"+
 			"  -v nexuswan_agent_state:/var/lib/nexuswan-agent \\\n"+
 			"  -e NEXUS_SERVER_URL=%q \\\n"+
 			"  -e NEXUS_NODE_TOKEN=%q \\\n"+
 			"  %s",
-		portRange, portRange, streamURL, plainToken, agentImage,
+		portRange, portRange, portRange, portRange, streamURL, plainToken, agentImage,
 	)
 
 	dockerCompose := fmt.Sprintf(
@@ -356,6 +357,7 @@ func (s *NodeService) buildDeployCommands(ctx context.Context, nodeName, plainTo
 			"      - net.ipv4.conf.all.src_valid_mark=1\n"+
 			"    ports:\n"+
 			"      - \"%s:%s/udp\"\n"+
+			"      - \"%s:%s/tcp\"\n"+
 			"    volumes:\n"+
 			"      - agent_state:/var/lib/nexuswan-agent\n"+
 			"    environment:\n"+
@@ -363,7 +365,7 @@ func (s *NodeService) buildDeployCommands(ctx context.Context, nodeName, plainTo
 			"      NEXUS_NODE_TOKEN: %q\n"+
 			"volumes:\n"+
 			"  agent_state:\n",
-		nodeName, agentImage, portRange, portRange, streamURL, plainToken,
+		nodeName, agentImage, portRange, portRange, portRange, portRange, streamURL, plainToken,
 	)
 
 	return NodeDeployCommands{

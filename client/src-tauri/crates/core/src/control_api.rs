@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::{ClientError, ClientResult};
-use crate::ipc::PublicTunnelSpec;
+use crate::mesh_types::{
+    default_driver_type, default_isolation_mode, default_keepalive, default_mtu,
+    CompiledFirewallRuleSpec, DerpRelaySpec, MeshPeerSpec, PublicTunnelSpec,
+};
 
 #[derive(Debug, Deserialize)]
 struct ApiEnvelope<T> {
@@ -31,14 +34,13 @@ pub struct TunnelInterfaceConfig {
     pub mtu: u16,
 }
 
-fn default_mtu() -> u16 {
-    1420
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TunnelGatewayConfig {
+    #[serde(default)]
     pub public_key: String,
+    #[serde(default)]
     pub preshared_key: Option<String>,
+    #[serde(default)]
     pub endpoint: String,
     #[serde(default)]
     pub allowed_ips: Vec<String>,
@@ -46,19 +48,27 @@ pub struct TunnelGatewayConfig {
     pub persistent_keepalive: u16,
 }
 
-fn default_keepalive() -> u16 {
-    25
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientTunnelConfig {
     pub config_version: i32,
+    #[serde(default)]
+    pub topology_hash: String,
     pub network_id: String,
     pub network_name: String,
+    #[serde(default = "default_driver_type")]
+    pub driver_type: String,
+    #[serde(default = "default_isolation_mode")]
+    pub isolation_mode: String,
     #[serde(default)]
     pub routed_subnets: Vec<String>,
     pub interface: TunnelInterfaceConfig,
     pub gateway: TunnelGatewayConfig,
+    #[serde(default)]
+    pub derp_relay: Option<DerpRelaySpec>,
+    #[serde(default)]
+    pub mesh_peers: Vec<MeshPeerSpec>,
+    #[serde(default)]
+    pub firewall_rules: Vec<CompiledFirewallRuleSpec>,
 }
 
 impl ClientTunnelConfig {
@@ -66,7 +76,18 @@ impl ClientTunnelConfig {
         PublicTunnelSpec {
             network_id: self.network_id.clone(),
             network_name: self.network_name.clone(),
+            driver_type: if self.driver_type.trim().is_empty() {
+                "wireguard".to_string()
+            } else {
+                self.driver_type.clone()
+            },
             config_version: self.config_version,
+            topology_hash: self.topology_hash.clone(),
+            isolation_mode: if self.isolation_mode.trim().is_empty() {
+                "mesh".to_string()
+            } else {
+                self.isolation_mode.clone()
+            },
             addresses: self.interface.addresses.clone(),
             dns: self.interface.dns.clone(),
             mtu: if self.interface.mtu >= 1280 {
@@ -84,6 +105,9 @@ impl ClientTunnelConfig {
             } else {
                 25
             },
+            derp_relay: self.derp_relay.clone(),
+            mesh_peers: self.mesh_peers.clone(),
+            firewall_rules: self.firewall_rules.clone(),
         }
     }
 }
@@ -127,10 +151,19 @@ pub struct ClientEnrollResult {
 pub struct ClientSyncResult {
     pub up_to_date: bool,
     pub config_version: i32,
+    #[serde(default)]
+    pub topology_hash: String,
     pub config: Option<ClientTunnelConfig>,
     pub quota_snapshot: ClientQuotaSnapshot,
     #[serde(default)]
     pub lan_peers: Vec<LanPeerEntry>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClientSyncTelemetry {
+    pub topology_hash: Option<String>,
+    pub disco_key: Option<String>,
+    pub endpoints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -412,7 +445,10 @@ impl ControlPlaneClient {
         let all: Vec<NetworkSummary> = Self::parse_envelope(resp).await?;
         Ok(all
             .into_iter()
-            .filter(|n| n.driver_type == "wireguard" && n.status == "active")
+            .filter(|n| {
+                (n.driver_type == "wireguard" || n.driver_type == "headscale")
+                    && n.status == "active"
+            })
             .collect())
     }
 
@@ -446,18 +482,40 @@ impl ControlPlaneClient {
         current_version: i32,
         tunnel_active: Option<bool>,
     ) -> ClientResult<ClientSyncResult> {
-        let active_qs = match tunnel_active {
-            Some(true) => "&tunnel_active=true",
-            Some(false) => "&tunnel_active=false",
-            None => "",
-        };
-        let url = format!(
-            "{}/api/v1/client/tunnel/sync?current_version={current_version}{active_qs}",
-            self.base_url
-        );
+        self.sync_tunnel_with_telemetry(device_token, current_version, tunnel_active, None)
+            .await
+    }
+
+    pub async fn sync_tunnel_with_telemetry(
+        &self,
+        device_token: &str,
+        current_version: i32,
+        tunnel_active: Option<bool>,
+        telemetry: Option<&ClientSyncTelemetry>,
+    ) -> ClientResult<ClientSyncResult> {
+        let mut parsed = Url::parse(&format!("{}/api/v1/client/tunnel/sync", self.base_url))
+            .map_err(|e| ClientError::InvalidConfig(format!("构建同步 URL 失败: {e}")))?;
+        {
+            let mut qp = parsed.query_pairs_mut();
+            qp.append_pair("current_version", &current_version.to_string());
+            if let Some(active) = tunnel_active {
+                qp.append_pair("tunnel_active", if active { "true" } else { "false" });
+            }
+            if let Some(meta) = telemetry {
+                if let Some(th) = meta.topology_hash.as_deref().filter(|s| !s.is_empty()) {
+                    qp.append_pair("topology_hash", th);
+                }
+                if let Some(dk) = meta.disco_key.as_deref().filter(|s| !s.is_empty()) {
+                    qp.append_pair("disco_key", dk);
+                }
+                if !meta.endpoints.is_empty() {
+                    qp.append_pair("endpoints", &meta.endpoints.join(","));
+                }
+            }
+        }
         let resp = self
             .http
-            .get(url)
+            .get(parsed)
             .header("X-Device-Token", device_token)
             .send()
             .await

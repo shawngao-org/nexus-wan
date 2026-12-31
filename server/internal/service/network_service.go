@@ -2,6 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -70,13 +73,48 @@ type EnrollTokenCreatedResult struct {
 	ExpiresAt   time.Time `json:"expires_at"`
 }
 
+type TailscalePreAuthKeyResult struct {
+	AuthKey        string    `json:"auth_key"`
+	EnrollURI      string    `json:"enroll_uri"`
+	LoginServerURL string    `json:"login_server_url"`
+	CLICommand     string    `json:"cli_command"`
+	InteractiveCmd string    `json:"interactive_cmd"`
+	NetworkID      string    `json:"network_id"`
+	NetworkName    string    `json:"network_name"`
+	Reusable       bool      `json:"reusable"`
+	ExpiresAt      time.Time `json:"expires_at"`
+}
+
 // --- Client Zero-Config Protocol DTOs ---
 
+type ClientDERPRelaySpec struct {
+	Endpoint        string `json:"endpoint"`
+	CertSHA256      string `json:"cert_sha256,omitempty"`
+	ServerPublicKey string `json:"server_public_key"`
+}
+
+type ClientMeshPeerSpec struct {
+	PeerID       string   `json:"peer_id"`
+	Name         string   `json:"name"`
+	PublicKey    string   `json:"public_key"`
+	DiscoKey     string   `json:"disco_key,omitempty"`
+	AssignedIPv4 string   `json:"assigned_ip_v4"`
+	AllowedIPs   []string `json:"allowed_ips"`
+	Endpoints    []string `json:"endpoints,omitempty"`
+	Online       bool     `json:"online"`
+}
+
 type ClientTunnelConfig struct {
-	ConfigVersion int      `json:"config_version"`
-	NetworkID     string   `json:"network_id"`
-	NetworkName   string   `json:"network_name"`
-	RoutedSubnets []string `json:"routed_subnets"`
+	ConfigVersion int                                `json:"config_version"`
+	TopologyHash  string                             `json:"topology_hash,omitempty"`
+	DriverType    string                             `json:"driver_type"`
+	IsolationMode string                             `json:"isolation_mode,omitempty"`
+	NetworkID     string                             `json:"network_id"`
+	NetworkName   string                             `json:"network_name"`
+	RoutedSubnets []string                           `json:"routed_subnets"`
+	DERPRelay     *ClientDERPRelaySpec               `json:"derp_relay,omitempty"`
+	MeshPeers     []ClientMeshPeerSpec               `json:"mesh_peers,omitempty"`
+	FirewallRules []protocol.DesiredFirewallRuleSpec `json:"firewall_rules,omitempty"`
 	Interface     struct {
 		Addresses []string `json:"addresses"`
 		DNS       []string `json:"dns"`
@@ -119,6 +157,7 @@ type ClientEnrollResult struct {
 type ClientSyncResult struct {
 	UpToDate      bool                    `json:"up_to_date"`
 	ConfigVersion int                     `json:"config_version"`
+	TopologyHash  string                  `json:"topology_hash,omitempty"`
 	Config        *ClientTunnelConfig     `json:"config,omitempty"`
 	QuotaSnapshot ClientQuotaSnapshot     `json:"quota_snapshot"`
 	LANPeers      []LANPeerDirectoryEntry `json:"lan_peers"`
@@ -140,6 +179,7 @@ type NetworkService struct {
 	sse         *ssehub.Hub
 	webhooks    *engine.WebhookDispatcher
 	audit       *AuditRecorder
+	tsCoord     *TailscaleCoordinator
 }
 
 func NewNetworkService(
@@ -201,13 +241,14 @@ type CreateNetworkInput struct {
 }
 
 type UpdateNetworkInput struct {
-	Name           *string   `json:"name"`
-	PublicEndpoint *string   `json:"public_endpoint"`
-	DNSServers     *[]string `json:"dns_servers"`
-	MTU            *int      `json:"mtu"`
-	IsolationMode  *string   `json:"isolation_mode"`
-	EnableNATExit  *bool     `json:"enable_nat_exit"`
-	Status         *string   `json:"status"`
+	Name           *string        `json:"name"`
+	PublicEndpoint *string        `json:"public_endpoint"`
+	DNSServers     *[]string      `json:"dns_servers"`
+	MTU            *int           `json:"mtu"`
+	IsolationMode  *string        `json:"isolation_mode"`
+	EnableNATExit  *bool          `json:"enable_nat_exit"`
+	Status         *string        `json:"status"`
+	DriverMeta     map[string]any `json:"driver_meta,omitempty"`
 }
 
 func (s *NetworkService) ListNetworks(ctx context.Context, subject rbac.Subject) ([]NetworkView, error) {
@@ -267,7 +308,7 @@ func (s *NetworkService) CreateNetwork(ctx context.Context, actor Actor, in Crea
 		return nil, err
 	}
 	if in.ListenPort < 1024 || in.ListenPort > 65535 {
-		return nil, apperr.BadRequest("UDP 监听端口需在 1024 到 65535 之间")
+		return nil, apperr.BadRequest("监听端口需在 1024 到 65535 之间")
 	}
 
 	mtu := in.MTU
@@ -302,6 +343,32 @@ func (s *NetworkService) CreateNetwork(ctx context.Context, actor Actor, in Crea
 		return nil, apperr.Internal("加密网关私钥失败", err)
 	}
 
+	driverMeta := make(map[string]any)
+	for k, v := range in.DriverMeta {
+		if k != "derp_key_enc" && k != "derp_cert_pem" && k != "derp_cert_sha256" {
+			driverMeta[k] = v
+		}
+	}
+	if driverType == protocol.DriverHeadscale {
+		if _, ok := driverMeta["enable_public_derp"]; !ok {
+			driverMeta["enable_public_derp"] = false
+		}
+		if _, ok := driverMeta["enable_magic_dns"]; !ok {
+			driverMeta["enable_magic_dns"] = true
+		}
+		certPEM, keyPEM, shaHex, _, certErr := crypto.GenerateSelfSignedDERPCert(endpoint)
+		if certErr != nil {
+			return nil, apperr.Internal("生成 DERP 中继 TLS 证书失败", certErr)
+		}
+		keyEnc, encErr := s.vault.EncryptWithAAD(keyPEM, "derp:"+netID)
+		if encErr != nil {
+			return nil, apperr.Internal("加密 DERP 中继私钥失败", encErr)
+		}
+		driverMeta["derp_cert_pem"] = certPEM
+		driverMeta["derp_key_enc"] = keyEnc
+		driverMeta["derp_cert_sha256"] = shaHex
+	}
+
 	net := &model.Network{
 		BaseUUIDModel:       model.BaseUUIDModel{ID: netID},
 		NodeID:              node.ID,
@@ -318,12 +385,12 @@ func (s *NetworkService) CreateNetwork(ctx context.Context, actor Actor, in Crea
 		EnableNATExit:       in.EnableNATExit,
 		ServerPublicKey:     pubKey,
 		ServerPrivateKeyEnc: privEnc,
-		DriverMeta:          model.NewJSONB(in.DriverMeta),
+		DriverMeta:          model.NewJSONB(driverMeta),
 		Status:              model.NetworkStatusActive,
 	}
 
 	if err := s.networkRepo.Create(ctx, net); err != nil {
-		return nil, apperr.Conflict("创建网络失败：同一边缘节点上的网卡名称或 UDP 监听端口不能重复")
+		return nil, apperr.Conflict("创建网络失败：同一边缘节点上的接口名称或监听端口不能重复")
 	}
 
 	net.Node = node
@@ -343,9 +410,14 @@ func (s *NetworkService) UpdateNetwork(ctx context.Context, actor Actor, network
 		net.Name = strings.TrimSpace(*in.Name)
 		clientConfigAffected = true
 	}
+	endpointChanged := false
 	if in.PublicEndpoint != nil && strings.TrimSpace(*in.PublicEndpoint) != "" {
-		net.PublicEndpoint = strings.TrimSpace(*in.PublicEndpoint)
-		clientConfigAffected = true
+		nextEP := strings.TrimSpace(*in.PublicEndpoint)
+		if nextEP != net.PublicEndpoint {
+			net.PublicEndpoint = nextEP
+			endpointChanged = true
+			clientConfigAffected = true
+		}
 	}
 	if in.DNSServers != nil {
 		net.DNSServers = model.NewJSONB(cleanDNSList(*in.DNSServers))
@@ -373,6 +445,32 @@ func (s *NetworkService) UpdateNetwork(ctx context.Context, actor Actor, network
 			return nil, apperr.BadRequest("status 必须为 active 或 stopped")
 		}
 		net.Status = *in.Status
+	}
+	if net.DriverType == protocol.DriverHeadscale && (len(in.DriverMeta) > 0 || endpointChanged) {
+		meta := make(map[string]any)
+		for k, v := range net.DriverMeta.Data {
+			meta[k] = v
+		}
+		if v, ok := in.DriverMeta["enable_public_derp"]; ok {
+			if b, isBool := v.(bool); isBool {
+				meta["enable_public_derp"] = b
+			}
+		}
+		if v, ok := in.DriverMeta["enable_magic_dns"]; ok {
+			if b, isBool := v.(bool); isBool {
+				meta["enable_magic_dns"] = b
+			}
+		}
+		if endpointChanged {
+			if certPEM, keyPEM, shaHex, _, certErr := crypto.GenerateSelfSignedDERPCert(net.PublicEndpoint); certErr == nil {
+				if keyEnc, encErr := s.vault.EncryptWithAAD(keyPEM, "derp:"+net.ID); encErr == nil {
+					meta["derp_cert_pem"] = certPEM
+					meta["derp_key_enc"] = keyEnc
+					meta["derp_cert_sha256"] = shaHex
+				}
+			}
+		}
+		net.DriverMeta = model.NewJSONB(meta)
 	}
 
 	err = s.store.WithinTx(ctx, func(txCtx context.Context) error {
@@ -436,6 +534,7 @@ type CreateEnrollTokenInput struct {
 	SuggestedName string  `json:"suggested_name"`
 	OwnerUserID   *string `json:"owner_user_id,omitempty"`
 	TTLMinutes    int     `json:"ttl_minutes"`
+	Reusable      bool    `json:"reusable"`
 }
 
 type UpdatePeerInput struct {
@@ -628,6 +727,96 @@ func (s *NetworkService) CreateEnrollToken(
 	}, nil
 }
 
+func (s *NetworkService) CreateTailscalePreAuthKey(
+	ctx context.Context,
+	actor Actor,
+	networkID string,
+	in CreateEnrollTokenInput,
+) (*TailscalePreAuthKeyResult, error) {
+	net, err := s.networkRepo.FindByID(ctx, networkID)
+	if err != nil || net == nil {
+		return nil, apperr.NotFound("网络")
+	}
+	if net.DriverType != protocol.DriverHeadscale {
+		return nil, apperr.CapabilityUnsupported("relay_management")
+	}
+
+	netPath := "/networks/" + networkID
+	targetOwnerID := actor.UserID
+	if in.OwnerUserID != nil && *in.OwnerUserID != "" && *in.OwnerUserID != actor.UserID {
+		if !s.rbacEngine.Has(actor.Subject, netPath, rbac.PrivPeerAllocate) {
+			return nil, apperr.Forbidden("无权为其他用户签发 Tailscale 预授权密钥")
+		}
+		targetOwnerID = strings.TrimSpace(*in.OwnerUserID)
+	} else if !s.rbacEngine.Has(actor.Subject, netPath, rbac.PrivPeerAllocateSelf) &&
+		!s.rbacEngine.Has(actor.Subject, netPath, rbac.PrivPeerAllocate) {
+		return nil, apperr.Forbidden("无权在此网络生成 Tailscale 预授权密钥")
+	}
+
+	if err := s.checkOwnerQuotaEligible(ctx, targetOwnerID); err != nil {
+		return nil, err
+	}
+
+	ttlMin := in.TTLMinutes
+	if ttlMin <= 0 {
+		ttlMin = 60
+	}
+	if ttlMin > 129600 { // max 90 days
+		ttlMin = 129600
+	}
+
+	plainKey, err := crypto.GeneratePlainRandomToken("nxwts_", 20)
+	if err != nil {
+		return nil, apperr.Internal("生成 Tailscale 预授权密钥失败", err)
+	}
+	tokHash := s.vault.HashToken(plainKey)
+	exp := time.Now().UTC().Add(time.Duration(ttlMin) * time.Minute)
+
+	rec := &model.EnrollToken{
+		NetworkID:     net.ID,
+		UserID:        targetOwnerID,
+		TokenHash:     tokHash,
+		SuggestedName: strings.TrimSpace(in.SuggestedName),
+		Reusable:      in.Reusable,
+		ExpiresAt:     exp,
+	}
+	if err := s.peerRepo.CreateEnrollToken(ctx, rec); err != nil {
+		return nil, apperr.Internal("保存预授权密钥失败", err)
+	}
+
+	loginServerURL := s.resolvePublicServerURL(ctx)
+	enrollURI := fmt.Sprintf("nexuswan://enroll?server=%s&token=%s",
+		url.QueryEscape(loginServerURL), url.QueryEscape(plainKey))
+	cliCmd := fmt.Sprintf("tailscale up --login-server=%s --authkey=%s --accept-routes", loginServerURL, plainKey)
+	interactiveCmd := fmt.Sprintf("tailscale up --login-server=%s --accept-routes", loginServerURL)
+
+	s.audit.Record(ctx, actor, "tailscale.preauth_key", netPath, rec.ID, "生成 Tailscale 预授权密钥", map[string]any{
+		"reusable":    in.Reusable,
+		"ttl_minutes": ttlMin,
+	})
+	return &TailscalePreAuthKeyResult{
+		AuthKey:        plainKey,
+		EnrollURI:      enrollURI,
+		LoginServerURL: loginServerURL,
+		CLICommand:     cliCmd,
+		InteractiveCmd: interactiveCmd,
+		NetworkID:      net.ID,
+		NetworkName:    net.Name,
+		Reusable:       in.Reusable,
+		ExpiresAt:      exp,
+	}, nil
+}
+
+func (s *NetworkService) resolvePublicServerURL(ctx context.Context) string {
+	publicServerURL := strings.TrimRight(strings.TrimSpace(s.cfg.PublicServerURL), "/")
+	if s.systemSvc != nil {
+		if settings, sErr := s.systemSvc.GetSettings(ctx); sErr == nil && settings != nil && strings.TrimSpace(settings.PublicServerURL) != "" {
+			publicServerURL = strings.TrimRight(strings.TrimSpace(settings.PublicServerURL), "/")
+		}
+	}
+	return publicServerURL
+}
+
 func (s *NetworkService) UpdatePeer(ctx context.Context, actor Actor, peerID string, in UpdatePeerInput) (*PeerView, error) {
 	peer, err := s.peerRepo.FindByID(ctx, peerID)
 	if err != nil || peer == nil {
@@ -707,6 +896,8 @@ func (s *NetworkService) UpdatePeer(ctx context.Context, actor Actor, peerID str
 	}
 	if needNodeSync {
 		s.agentHub.NotifyNodeConfigChanged(ctx, net.NodeID)
+	} else if net.DriverType == protocol.DriverHeadscale && s.tsCoord != nil {
+		s.tsCoord.NotifyNetworkChanged(net.ID)
 	}
 	s.audit.Record(ctx, actor, "peer.update", peerPath, peer.ID, "更新设备 "+peer.Name, nil)
 
@@ -999,13 +1190,16 @@ func (s *NetworkService) EnrollClientWithToken(ctx context.Context, in ClientEnr
 		if err != nil {
 			return apperr.Internal("校验接入码失败", err)
 		}
-		if enrollRec == nil || enrollRec.UsedAt != nil || !enrollRec.ExpiresAt.After(now) {
+		if enrollRec == nil || (!enrollRec.Reusable && enrollRec.UsedAt != nil) || !enrollRec.ExpiresAt.After(now) {
 			return apperr.Unauthorized("客户端接入码无效、已使用或已过期")
 		}
 
 		net, err = s.networkRepo.FindByID(txCtx, enrollRec.NetworkID)
 		if err != nil || net == nil || net.Status != model.NetworkStatusActive {
 			return apperr.NotFound("目标网络不存在或已停用")
+		}
+		if _, enabled := protocol.CapabilitiesForDriver(net.DriverType); !enabled {
+			return apperr.CapabilityUnsupported(string(net.DriverType))
 		}
 
 		devName := strings.TrimSpace(in.DeviceName)
@@ -1044,6 +1238,9 @@ func (s *NetworkService) RegisterClientByLogin(ctx context.Context, actor Actor,
 	net, err := s.networkRepo.FindByID(ctx, networkID)
 	if err != nil || net == nil || net.Status != model.NetworkStatusActive {
 		return nil, apperr.NotFound("目标网络不存在或已停用")
+	}
+	if _, enabled := protocol.CapabilitiesForDriver(net.DriverType); !enabled {
+		return nil, apperr.CapabilityUnsupported(string(net.DriverType))
 	}
 	netPath := "/networks/" + networkID
 	if !s.rbacEngine.Has(actor.Subject, netPath, rbac.PrivPeerAllocateSelf) &&
@@ -1106,13 +1303,24 @@ func (s *NetworkService) markPeerDisconnectedAndBroadcast(ctx context.Context, p
 	}
 	s.sse.Publish("peer.offline", "/networks/"+peer.NetworkID, rbac.PrivPeerAudit, peer.UserID, payload)
 	s.sse.Publish("peer.offline", "/system", rbac.PrivSysAudit, "", payload)
+	if s.tsCoord != nil {
+		s.tsCoord.NotifyNetworkChanged(peer.NetworkID)
+	}
+}
+
+type ClientSyncOptions struct {
+	CurrentVersion int
+	TopologyHash   string
+	TunnelActive   *bool
+	DiscoKey       string
+	Endpoints      []string
+	ClientIP       string
 }
 
 func (s *NetworkService) SyncClientTunnel(
 	ctx context.Context,
 	rawDeviceToken string,
-	clientCurrentVersion int,
-	tunnelActive *bool,
+	opts ClientSyncOptions,
 ) (*ClientSyncResult, error) {
 	trimmed := strings.TrimSpace(rawDeviceToken)
 	if trimmed == "" {
@@ -1124,10 +1332,82 @@ func (s *NetworkService) SyncClientTunnel(
 		return nil, apperr.ClientTokenRevoked()
 	}
 
-	if tunnelActive != nil {
-		if !*tunnelActive {
+	net, err := s.networkRepo.FindByID(ctx, peer.NetworkID)
+	if err != nil || net == nil {
+		return nil, apperr.ClientTokenRevoked()
+	}
+
+	// Update Tailscale P2P metadata (DiscoKey, direct UDP endpoints, and live presence heartbeat) for NexusWAN clients.
+	if net.DriverType == protocol.DriverHeadscale {
+		meta := cloneMetaMap(peer.PeerMeta.Data)
+		metaChanged := false
+
+		if dk := strings.TrimSpace(opts.DiscoKey); dk != "" {
+			if prevDK, _ := meta["disco_key"].(string); prevDK != dk {
+				meta["disco_key"] = dk
+				metaChanged = true
+			}
+		}
+
+		routes, _ := s.networkRepo.ListRoutes(ctx, net.ID)
+		excludedEndpointPfxs := collectOverlayExcludedPrefixes(net, routes)
+
+		cleanEPs := make([]string, 0, len(opts.Endpoints))
+		for _, rawEP := range opts.Endpoints {
+			if ap, apErr := netip.ParseAddrPort(strings.TrimSpace(rawEP)); apErr == nil && isAllowedUnderlayEndpointAddr(ap, excludedEndpointPfxs) {
+				cleanEPs = append(cleanEPs, ap.String())
+			}
+		}
+		if len(cleanEPs) > 0 {
+			prevEPs := extractPeerEndpointStrings(meta)
+			if strings.Join(prevEPs, ",") != strings.Join(cleanEPs, ",") {
+				meta["endpoints"] = cleanEPs
+				peer.LastEndpoint = cleanEPs[0]
+				metaChanged = true
+			}
+		} else if opts.ClientIP != "" && peer.LastEndpoint == "" {
+			peer.LastEndpoint = opts.ClientIP
+			metaChanged = true
+		}
+
+		isActive := opts.TunnelActive == nil || *opts.TunnelActive
+		if isActive && peer.Status == model.PeerStatusActive {
+			now := time.Now().UTC()
+			needHandshakeRefresh := peer.LastHandshakeAt == nil || time.Since(*peer.LastHandshakeAt) > 25*time.Second || peer.DisconnectedAt != nil
+			if metaChanged || needHandshakeRefresh {
+				wasOnline := model.IsPeerOnline(peer)
+				peer.LastHandshakeAt = &now
+				peer.DisconnectedAt = nil
+				peer.PeerMeta = model.NewJSONB(meta)
+				_ = s.peerRepo.Save(ctx, peer)
+				if !wasOnline {
+					payload := map[string]any{
+						"peer_id":           peer.ID,
+						"network_id":        peer.NetworkID,
+						"online":            true,
+						"rx_bps":            0,
+						"tx_bps":            0,
+						"total_rx_bytes":    peer.TotalRxBytes,
+						"total_tx_bytes":    peer.TotalTxBytes,
+						"last_handshake_at": peer.LastHandshakeAt,
+					}
+					s.sse.Publish("peer.telemetry", "/networks/"+peer.NetworkID, rbac.PrivPeerAudit, peer.UserID, payload)
+					s.sse.Publish("peer.online", "/system", rbac.PrivSysAudit, "", payload)
+				}
+				if metaChanged && s.tsCoord != nil {
+					s.tsCoord.NotifyNetworkChangedExcept(net.ID, peer.ID)
+				}
+			}
+		}
+	}
+
+	if opts.TunnelActive != nil {
+		if !*opts.TunnelActive {
 			if model.IsPeerOnline(peer) {
 				s.markPeerDisconnectedAndBroadcast(ctx, peer)
+				if net.DriverType == protocol.DriverHeadscale && s.tsCoord != nil {
+					s.tsCoord.NotifyNetworkChangedExcept(net.ID, peer.ID)
+				}
 			}
 		} else if peer.DisconnectedAt != nil {
 			wasOnline := model.IsPeerOnline(peer)
@@ -1150,12 +1430,7 @@ func (s *NetworkService) SyncClientTunnel(
 		}
 	}
 
-	net, err := s.networkRepo.FindByID(ctx, peer.NetworkID)
-	if err != nil || net == nil {
-		return nil, apperr.ClientTokenRevoked()
-	}
 	quota, _ := s.userRepo.GetQuota(ctx, peer.UserID)
-
 	snapshot := s.buildClientQuotaSnapshot(peer, quota)
 
 	// Build LAN peer directory when network is in mesh mode so friends can see online peers & ping IPs.
@@ -1164,17 +1439,21 @@ func (s *NetworkService) SyncClientTunnel(
 		allPeers, _ := s.peerRepo.ListActiveByNetwork(ctx, net.ID)
 		for i := range allPeers {
 			p := &allPeers[i]
+			online := model.IsPeerOnline(p)
+			if !online && net.DriverType == protocol.DriverHeadscale && s.tsCoord != nil {
+				online = s.tsCoord.isPeerStreamConnected(p.ID)
+			}
 			lanPeers = append(lanPeers, LANPeerDirectoryEntry{
 				PeerID:       p.ID,
 				Name:         p.Name,
 				AssignedIPv4: p.AssignedIPv4,
 				DeviceOS:     p.DeviceOS,
-				Online:       model.IsPeerOnline(p),
+				Online:       online,
 			})
 		}
 	}
 
-	if clientCurrentVersion >= peer.ConfigVersion {
+	if net.DriverType != protocol.DriverHeadscale && opts.CurrentVersion >= peer.ConfigVersion {
 		return &ClientSyncResult{
 			UpToDate:      true,
 			ConfigVersion: peer.ConfigVersion,
@@ -1192,9 +1471,23 @@ func (s *NetworkService) SyncClientTunnel(
 		return nil, err
 	}
 
+	if net.DriverType == protocol.DriverHeadscale &&
+		opts.CurrentVersion >= peer.ConfigVersion &&
+		opts.TopologyHash != "" &&
+		opts.TopologyHash == cfg.TopologyHash {
+		return &ClientSyncResult{
+			UpToDate:      true,
+			ConfigVersion: peer.ConfigVersion,
+			TopologyHash:  cfg.TopologyHash,
+			QuotaSnapshot: snapshot,
+			LANPeers:      lanPeers,
+		}, nil
+	}
+
 	return &ClientSyncResult{
 		UpToDate:      false,
 		ConfigVersion: peer.ConfigVersion,
+		TopologyHash:  cfg.TopologyHash,
 		Config:        cfg,
 		QuotaSnapshot: snapshot,
 		LANPeers:      lanPeers,
@@ -1431,6 +1724,8 @@ func (s *NetworkService) buildClientTunnelConfig(ctx context.Context, net *model
 	}
 	var cfg ClientTunnelConfig
 	cfg.ConfigVersion = peer.ConfigVersion
+	cfg.DriverType = string(net.DriverType)
+	cfg.IsolationMode = net.IsolationMode
 	cfg.NetworkID = net.ID
 	cfg.NetworkName = net.Name
 	if tpl.RoutedSubnets != nil {
@@ -1446,7 +1741,200 @@ func (s *NetworkService) buildClientTunnelConfig(ctx context.Context, net *model
 	cfg.Gateway.Endpoint = tpl.Endpoint
 	cfg.Gateway.AllowedIPs = tpl.AllowedIPs
 	cfg.Gateway.PersistentKeepalive = tpl.PersistentKeepalive
+
+	if net.DriverType == protocol.DriverHeadscale {
+		node, _ := s.nodeRepo.FindByID(ctx, net.NodeID)
+		fallbackHost := ""
+		if node != nil {
+			fallbackHost = node.PublicHost
+		}
+		host, port := parseEndpointHostPort(net.PublicEndpoint, fallbackHost, net.ListenPort)
+		derpEndpoint := fmt.Sprintf("%s:%d", host, port)
+
+		certSHA := ""
+		if net.DriverMeta.Data != nil {
+			certSHA, _ = net.DriverMeta.Data["derp_cert_sha256"].(string)
+		}
+		if certSHA == "" && s.tsCoord != nil {
+			_ = s.tsCoord.buildNetworkDERPMap(ctx, net)
+			if net.DriverMeta.Data != nil {
+				certSHA, _ = net.DriverMeta.Data["derp_cert_sha256"].(string)
+			}
+		}
+
+		cfg.DERPRelay = &ClientDERPRelaySpec{
+			Endpoint:        derpEndpoint,
+			CertSHA256:      certSHA,
+			ServerPublicKey: net.ServerPublicKey,
+		}
+
+		activePeers, _ := s.peerRepo.ListActiveByNetwork(ctx, net.ID)
+		routes, _ := s.networkRepo.ListRoutes(ctx, net.ID)
+		fwRules, _ := s.networkRepo.ListFirewallRules(ctx, net.ID)
+
+		routesByPeer := make(map[string][]string)
+		for _, rt := range routes {
+			if rt.Enabled && rt.ViaPeerID != nil && *rt.ViaPeerID != "" {
+				routesByPeer[*rt.ViaPeerID] = append(routesByPeer[*rt.ViaPeerID], rt.DestinationCIDR)
+			}
+		}
+		excludedEndpointPfxs := collectOverlayExcludedPrefixes(net, routes)
+
+		meshPeers := make([]ClientMeshPeerSpec, 0, len(activePeers))
+		type hashablePeer struct {
+			PeerID     string   `json:"i"`
+			PublicKey  string   `json:"k"`
+			DiscoKey   string   `json:"d"`
+			AssignedIP string   `json:"a"`
+			AllowedIPs []string `json:"r"`
+			Endpoints  []string `json:"e"`
+		}
+		hashPeers := make([]hashablePeer, 0, len(activePeers))
+
+		for i := range activePeers {
+			p := &activePeers[i]
+			if p.ID == peer.ID {
+				continue
+			}
+			allowed := []string{p.AssignedIPv4 + "/32"}
+			if extra := routesByPeer[p.ID]; len(extra) > 0 {
+				allowed = append(allowed, extra...)
+			}
+			dk, _ := p.PeerMeta.Data["disco_key"].(string)
+			eps := filterUnderlayEndpointStrings(extractPeerEndpointStrings(p.PeerMeta.Data), excludedEndpointPfxs)
+			online := model.IsPeerOnline(p)
+			if !online && s.tsCoord != nil {
+				online = s.tsCoord.isPeerStreamConnected(p.ID)
+			}
+			meshPeers = append(meshPeers, ClientMeshPeerSpec{
+				PeerID:       p.ID,
+				Name:         p.Name,
+				PublicKey:    p.PublicKey,
+				DiscoKey:     dk,
+				AssignedIPv4: p.AssignedIPv4,
+				AllowedIPs:   allowed,
+				Endpoints:    eps,
+				Online:       online,
+			})
+			hashPeers = append(hashPeers, hashablePeer{
+				PeerID:     p.ID,
+				PublicKey:  p.PublicKey,
+				DiscoKey:   dk,
+				AssignedIP: p.AssignedIPv4,
+				AllowedIPs: allowed,
+				Endpoints:  eps,
+			})
+		}
+		cfg.MeshPeers = meshPeers
+		cfg.FirewallRules = s.agentHub.CompileFirewallRuleSpecs(ctx, net.CIDRv4, activePeers, fwRules)
+
+		hashPayload, _ := json.Marshal(struct {
+			Ver       int                                `json:"v"`
+			Iso       string                             `json:"iso"`
+			Addrs     []string                           `json:"addr"`
+			DNS       []string                           `json:"dns"`
+			MTU       int                                `json:"mtu"`
+			Allowed   []string                           `json:"allow"`
+			Routed    []string                           `json:"routed"`
+			DERP      *ClientDERPRelaySpec               `json:"derp"`
+			Peers     []hashablePeer                     `json:"peers"`
+			Firewall  []protocol.DesiredFirewallRuleSpec `json:"fw"`
+		}{
+			Ver:      cfg.ConfigVersion,
+			Iso:      cfg.IsolationMode,
+			Addrs:    cfg.Interface.Addresses,
+			DNS:      cfg.Interface.DNS,
+			MTU:      cfg.Interface.MTU,
+			Allowed:  cfg.Gateway.AllowedIPs,
+			Routed:   cfg.RoutedSubnets,
+			DERP:     cfg.DERPRelay,
+			Peers:    hashPeers,
+			Firewall: cfg.FirewallRules,
+		})
+		sum := sha256.Sum256(hashPayload)
+		cfg.TopologyHash = hex.EncodeToString(sum[:12])
+	}
+
 	return &cfg, nil
+}
+
+func extractPeerEndpointStrings(meta map[string]any) []string {
+	if meta == nil {
+		return nil
+	}
+	var out []string
+	if rawSlice, ok := meta["endpoints"].([]any); ok {
+		for _, item := range rawSlice {
+			if s, isStr := item.(string); isStr && s != "" {
+				out = append(out, s)
+			}
+		}
+	} else if strSlice, ok := meta["endpoints"].([]string); ok {
+		for _, s := range strSlice {
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+// collectOverlayExcludedPrefixes gathers all IPv4 prefixes routed inside the virtual overlay
+// (the overlay CIDR itself, enabled non-default subnet routes like 192.168.101.0/24, CGNAT 100.64/10,
+// link-local 169.254/16, Fake-IP 198.18/15, and loopback 127/8) so P2P Disco endpoints falling inside
+// tunnel-routed subnets can never trigger recursive tunnel-in-tunnel routing loops on peers.
+func collectOverlayExcludedPrefixes(netModel *model.Network, routes []model.Route) []netip.Prefix {
+	pfxs := []netip.Prefix{
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("127.0.0.0/8"),
+	}
+	if netModel != nil {
+		if overlayPfx, err := netip.ParsePrefix(strings.TrimSpace(netModel.CIDRv4)); err == nil && overlayPfx.Bits() > 0 {
+			pfxs = append(pfxs, overlayPfx.Masked())
+		}
+	}
+	for _, rt := range routes {
+		if !rt.Enabled {
+			continue
+		}
+		if pfx, err := netip.ParsePrefix(strings.TrimSpace(rt.DestinationCIDR)); err == nil && pfx.Addr().Is4() && pfx.Bits() > 0 {
+			pfxs = append(pfxs, pfx.Masked())
+		}
+	}
+	return pfxs
+}
+
+func isAllowedUnderlayEndpointAddr(ap netip.AddrPort, excluded []netip.Prefix) bool {
+	if !ap.IsValid() || ap.Port() == 0 {
+		return false
+	}
+	addr := ap.Addr().Unmap()
+	if !addr.IsValid() || addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() {
+		return false
+	}
+	if addr.Is4() {
+		for _, pfx := range excluded {
+			if pfx.Contains(addr) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func filterUnderlayEndpointStrings(raw []string, excluded []netip.Prefix) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		if ap, err := netip.ParseAddrPort(strings.TrimSpace(s)); err == nil && isAllowedUnderlayEndpointAddr(ap, excluded) {
+			out = append(out, ap.String())
+		}
+	}
+	return out
 }
 
 func (s *NetworkService) buildClientEnrollResult(
@@ -1502,8 +1990,20 @@ func (s *NetworkService) buildNetworkView(ctx context.Context, subject rbac.Subj
 		}
 	}
 
+	netCopy := *net
+	if netCopy.DriverMeta.Data != nil {
+		cleanMeta := make(map[string]any, len(netCopy.DriverMeta.Data))
+		for k, v := range netCopy.DriverMeta.Data {
+			if k == "derp_key_enc" || k == "derp_cert_pem" {
+				continue
+			}
+			cleanMeta[k] = v
+		}
+		netCopy.DriverMeta = model.NewJSONB(cleanMeta)
+	}
+
 	return &NetworkView{
-		Network:             *net,
+		Network:             netCopy,
 		GatewayIPv4:         gwIP,
 		Capabilities:        caps,
 		EffectivePrivileges: effPrivs,

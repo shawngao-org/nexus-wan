@@ -11,7 +11,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { formatBytes } from '@nexuswan/shared';
+import { formatBytes, formatDriverBadge } from '@nexuswan/shared';
 import {
   Badge,
   Button,
@@ -124,6 +124,8 @@ export function App() {
   activeProfileRef.current = activeProfile;
   const daemonStatusRef = useRef(daemonStatus);
   daemonStatusRef.current = daemonStatus;
+  const metricsRef = useRef(metrics);
+  metricsRef.current = metrics;
   const togglingTunnelRef = useRef(false);
 
   const setProfileSelfOnline = useCallback((profileId: string, online: boolean) => {
@@ -206,14 +208,24 @@ export function App() {
           typeof overrideConnected === 'boolean'
             ? overrideConnected
             : Boolean(liveDaemon.connected && liveDaemon.active_profile_id === target.profile_id);
+        const isMesh = target.config.driver_type === 'headscale';
         const res = await api.syncClientTunnel(
           target.device_token,
           target.config.config_version,
           isTunnelActive,
+          isMesh
+            ? {
+                topologyHash: target.config.topology_hash,
+                discoKey: isTunnelActive ? metricsRef.current.disco_public_key ?? undefined : undefined,
+                endpoints: isTunnelActive ? metricsRef.current.discovered_endpoints : undefined,
+              }
+            : undefined,
         );
 
         const nextConfig = !res.up_to_date && res.config ? res.config : target.config;
         const versionChanged = nextConfig.config_version !== target.config.config_version;
+        const topologyChanged =
+          (nextConfig.topology_hash || '') !== (target.config.topology_hash || '');
         const nowIso = new Date().toISOString();
 
         setProfiles((prev) =>
@@ -247,9 +259,9 @@ export function App() {
           return;
         }
 
-        // Seamless 0ms-disruption route/DNS hot-reload when control plane pushes a new config_version!
+        // Seamless 0ms-disruption route/DNS/peer-topology hot-reload!
         if (
-          versionChanged &&
+          (versionChanged || topologyChanged) &&
           daemonStatusRef.current.connected &&
           daemonStatusRef.current.active_profile_id === target.profile_id
         ) {
@@ -259,10 +271,12 @@ export function App() {
           );
           daemonStatusRef.current = st;
           setDaemonStatus(st);
-          toast.success(
-            `隧道策略已无损热更新至 v${nextConfig.config_version}`,
-            '最新子网路由与 DNS 已即时生效',
-          );
+          if (versionChanged) {
+            toast.success(
+              `隧道策略已无损热更新至 v${nextConfig.config_version}`,
+              '最新子网路由与 DNS 已即时生效',
+            );
+          }
         } else if (manual) {
           toast.success('已同步最新专网状态与节点目录');
         }
@@ -322,7 +336,10 @@ export function App() {
       togglingTunnelRef.current = true;
       setTogglingTunnel(true);
       try {
-        if (inTauri && !daemonStatusRef.current.running) {
+        if (
+          inTauri &&
+          (!daemonStatusRef.current.running || daemonStatusRef.current.needs_upgrade)
+        ) {
           const st = await tauriBridge.installDaemon();
           daemonStatusRef.current = st;
           setDaemonStatus(st);
@@ -342,6 +359,11 @@ export function App() {
           `虚拟网卡 ${st.interface_name || 'utun'} · 内网 IP ${st.assigned_ip || '-'}`,
         );
         void performProfileSync(target, false, st.connected);
+        if (st.connected && target.config.driver_type === 'headscale') {
+          window.setTimeout(() => {
+            void performProfileSync(target, false, true);
+          }, 1500);
+        }
       } catch (err) {
         const freshStatus = await tauriBridge.getDaemonStatus();
         daemonStatusRef.current = freshStatus;
@@ -428,14 +450,30 @@ export function App() {
   }, [connectProfile, notifyProfileDisconnected, toast]);
 
   const handleInstallDaemon = async () => {
+    const wasUpgrade = Boolean(daemonStatusRef.current.running && daemonStatusRef.current.needs_upgrade);
+    const reconnectTarget =
+      daemonStatusRef.current.connected &&
+      activeProfile &&
+      daemonStatusRef.current.active_profile_id === activeProfile.profile_id
+        ? activeProfile
+        : null;
+
     setInstallingDaemon(true);
     try {
       const st = await tauriBridge.installDaemon();
       daemonStatusRef.current = st;
       setDaemonStatus(st);
-      toast.success('NexusWAN 特权守护服务已激活', '现在可随时免密码一键开关虚拟专网');
+      if (reconnectTarget) {
+        toast.success('后台守护服务已完成热升级', '正在自动重连当前虚拟专网...');
+        await connectProfile(reconnectTarget);
+      } else {
+        toast.success(
+          wasUpgrade ? 'NexusWAN 后台守护服务已更新至最新内核' : 'NexusWAN 特权守护服务已激活',
+          '现在可随时免密码一键开关虚拟专网',
+        );
+      }
     } catch (err) {
-      toast.error('启用守护服务失败', err instanceof Error ? err.message : '请确认已完成系统授权');
+      toast.error('启用或更新守护服务失败', err instanceof Error ? err.message : '请确认已完成系统授权');
     } finally {
       setInstallingDaemon(false);
     }
@@ -546,10 +584,20 @@ export function App() {
           <div>
             <div className="flex items-center gap-2">
               <span className="text-sm font-semibold tracking-tight">NexusWAN</span>
-              <Badge tone={daemonStatus.running ? 'success' : inTauri ? 'warning' : 'neutral'}>
+              <Badge
+                tone={
+                  daemonStatus.running && !daemonStatus.needs_upgrade
+                    ? 'success'
+                    : inTauri
+                      ? 'warning'
+                      : 'neutral'
+                }
+              >
                 <Cpu className="h-3 w-3" />
                 {daemonStatus.running
-                  ? '守护已就绪'
+                  ? daemonStatus.needs_upgrade
+                    ? '守护需更新'
+                    : '守护已就绪'
                   : inTauri
                     ? '守护待启用'
                     : 'Web 预览'}
@@ -609,12 +657,16 @@ export function App() {
 
       {/* Main Cockpit Content */}
       <main className="relative z-10 mx-auto flex w-full max-w-5xl flex-1 flex-col gap-4 p-5">
-        {/* Privileged Daemon One-Click Setup Banner */}
-        {inTauri && !daemonStatus.running && (
+        {/* Privileged Daemon One-Click Setup / Outdated Daemon Upgrade Banner */}
+        {inTauri && (!daemonStatus.running || daemonStatus.needs_upgrade) && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs">
             <div className="flex items-center gap-2.5 text-amber-800 dark:text-amber-200">
               <ShieldAlert className="h-4 w-4 shrink-0 text-amber-500" />
-              <span>首次连接需启用后台网络服务，授权一次后即可直接开关专网。</span>
+              <span>
+                {daemonStatus.running && daemonStatus.needs_upgrade
+                  ? '检测到新版客户端内核，后台守护服务仍是旧版本（拖拽替换应用后需同步更新后台服务以启用完整 Tailscale P2P / DERP 组网能力）。'
+                  : '首次连接需启用后台网络服务，授权一次后即可直接开关专网。'}
+              </span>
             </div>
             <Button
               size="sm"
@@ -622,7 +674,9 @@ export function App() {
               onClick={handleInstallDaemon}
             >
               <Sparkles className="h-3.5 w-3.5" />
-              一键授权启用守护服务
+              {daemonStatus.running && daemonStatus.needs_upgrade
+                ? '一键更新守护服务'
+                : '一键授权启用守护服务'}
             </Button>
           </div>
         )}
@@ -702,8 +756,8 @@ export function App() {
                   </div>
                   <span className="font-mono text-[11px] text-zinc-400">
                     {isCurrentProfileConnected
-                      ? daemonStatus.interface_name || 'utun'
-                      : 'WireGuard'}
+                      ? `${formatDriverBadge(activeProfile.config.driver_type)} · ${daemonStatus.interface_name || 'utun'}`
+                      : formatDriverBadge(activeProfile.config.driver_type)}
                   </span>
                 </div>
 
@@ -743,12 +797,16 @@ export function App() {
                   </div>
                   <p className="text-xs text-zinc-500 tabular-nums dark:text-zinc-400">
                     {isCurrentProfileConnected
-                      ? metrics.last_handshake_ago_sec !== null
-                        ? `最近握手 ${metrics.last_handshake_ago_sec}s 前${
+                      ? activeProfile.config.driver_type === 'headscale'
+                        ? `${metrics.derp_connected ? 'DERP 已就绪' : 'DERP 连接中'} · P2P 直连 ${metrics.p2p_direct_peers ?? 0} 台${
                             metrics.handshake_rtt_ms ? ` · ${metrics.handshake_rtt_ms} ms` : ''
                           }`
-                        : '正在握手...'
-                      : activeProfile.config.gateway.endpoint}
+                        : metrics.last_handshake_ago_sec !== null
+                          ? `最近握手 ${metrics.last_handshake_ago_sec}s 前${
+                              metrics.handshake_rtt_ms ? ` · ${metrics.handshake_rtt_ms} ms` : ''
+                            }`
+                          : '正在握手...'
+                      : activeProfile.config.derp_relay?.endpoint || activeProfile.config.gateway.endpoint}
                   </p>
                 </div>
 

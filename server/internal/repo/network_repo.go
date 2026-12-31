@@ -106,7 +106,18 @@ func (r *NetworkRepo) FindRouteByID(ctx context.Context, networkID, routeID stri
 }
 
 func (r *NetworkRepo) CreateRoute(ctx context.Context, rt *model.Route) error {
-	return r.store.DB(ctx).Create(rt).Error
+	wantEnabled := rt.Enabled
+	return r.store.WithinTx(ctx, func(txCtx context.Context) error {
+		db := r.store.DB(txCtx)
+		if err := db.Create(rt).Error; err != nil {
+			return err
+		}
+		if !wantEnabled {
+			rt.Enabled = false
+			return db.Model(rt).UpdateColumn("enabled", false).Error
+		}
+		return nil
+	})
 }
 
 func (r *NetworkRepo) SaveRoute(ctx context.Context, rt *model.Route) error {

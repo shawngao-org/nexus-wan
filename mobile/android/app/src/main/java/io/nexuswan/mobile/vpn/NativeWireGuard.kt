@@ -11,15 +11,15 @@ object NativeWireGuard {
     external fun nativeGenerateKeypair(): String
 
     @JvmStatic
-    external fun nativeStartTunnel(
+    external fun nativeStartTunnelSpec(
         vpnService: VpnService,
         tunFd: Int,
         privateKey: String,
-        serverPublicKey: String,
-        presharedKey: String,
-        endpoint: String,
-        keepaliveSec: Int,
+        specJson: String,
     ): Long
+
+    @JvmStatic
+    external fun nativeUpdateTopology(handle: Long, specJson: String): Boolean
 
     @JvmStatic
     external fun nativeSwapTunFd(handle: Long, newTunFd: Int): Boolean

@@ -299,9 +299,9 @@ export function InspectorTabs({
             </div>
             <div className="space-y-1 text-xs text-zinc-600 dark:text-zinc-400">
               <div className="flex items-center justify-between gap-2">
-                <span>网关 Endpoint</span>
+                <span>{profile.config.driver_type === 'headscale' ? 'DERP / STUN 中继' : '网关 Endpoint'}</span>
                 <code className="font-mono text-zinc-900 dark:text-zinc-200">
-                  {profile.config.gateway.endpoint}
+                  {profile.config.derp_relay?.endpoint || profile.config.gateway.endpoint}
                 </code>
               </div>
               <div className="flex items-center justify-between gap-2">

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
-import { NexusAPIError, type Network } from '@nexuswan/shared';
+import { formatDriverBadge, NexusAPIError, type Network } from '@nexuswan/shared';
 import {
   ActionButton,
   BottomSheet,
@@ -215,7 +215,7 @@ export function EnrollSheet({
       const authedClient = createScopedApiClient(normalized, tokens.access_token);
       const allNets = await authedClient.listNetworks();
       const activeNets = allNets.filter(
-        (n) => n.driver_type === 'wireguard' && n.status === 'active',
+        (n) => (n.driver_type === 'wireguard' || n.driver_type === 'headscale') && n.status === 'active',
       );
       setMfaRequired(false);
       setMfaCode('');
@@ -302,7 +302,7 @@ export function EnrollSheet({
           <TextField
             label="接入链接或一次性接入码"
             leadingIcon="key"
-            placeholder="nexuswan://enroll?... 或 nxwe_..."
+            placeholder="nexuswan://enroll?... 或 nxwe_... / nxwts_..."
             autoCapitalize="none"
             autoCorrect={false}
             value={rawTokenInput}
@@ -423,6 +423,10 @@ export function EnrollSheet({
                         <Text style={{ fontSize: 14, fontWeight: '700', color: colors.text }}>
                           {net.name}
                         </Text>
+                        <StatusBadge
+                          label={formatDriverBadge(net.driver_type)}
+                          tone={net.driver_type === 'headscale' ? 'accent' : 'neutral'}
+                        />
                       </View>
                       <Text style={{ fontSize: 12, color: colors.textMuted }}>
                         {net.cidr_v4} · {net.public_endpoint}

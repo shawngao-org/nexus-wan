@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { ArrowRight, Globe, Network as NetworkIcon, Plus, RefreshCw } from 'lucide-react';
 import {
   Privileges,
+  formatDriverBadge,
   type Capabilities,
   type DriverDescriptor,
   type GatewayNode,
@@ -28,8 +29,9 @@ import { PageHeader, extractErrorMessage } from '../../components/PageHeader';
 import { useAuth } from '../../context/AuthContext';
 
 const CAPABILITY_LABELS: Array<{ key: keyof Capabilities; label: string }> = [
+  { key: 'relay_management', label: '自建 DERP 中继' },
   { key: 'rate_limit', label: '单设备限速' },
-  { key: 'traffic_quota', label: '精确流量统计' },
+  { key: 'traffic_quota', label: '流量统计' },
   { key: 'route_management', label: '子网路由' },
   { key: 'firewall_policy', label: '流量防火墙' },
   { key: 'config_export', label: '二维码/.conf' },
@@ -60,6 +62,7 @@ export function NetworksPage() {
   const [mtu, setMtu] = useState('1420');
   const [isolationMode, setIsolationMode] = useState<'mesh' | 'isolated'>('mesh');
   const [enableNatExit, setEnableNatExit] = useState(false);
+  const [enablePublicDerp, setEnablePublicDerp] = useState(false);
   const [creating, setCreating] = useState(false);
 
   const canViewNodes = canAnyUnder('/nodes', Privileges.NodeAudit);
@@ -104,17 +107,29 @@ export function NetworksPage() {
     };
   }, [api, subscribeSSE]);
 
-  // Auto-recommend non-conflicting wg<N>, 10.100.<N>.0/24, and port 51820+N when opening wizard
-  const openCreateWizard = () => {
+  // Auto-recommend non-conflicting interface, CIDR, and port 51820+N when opening wizard
+  const applyRecommendedDefaultsForDriver = (nextDriver: string) => {
     const idx = networks.length;
-    setIfaceName(`wg${idx}`);
-    setCidrV4(`10.100.${idx % 250}.0/24`);
+    if (nextDriver === 'headscale') {
+      setIfaceName(`ts${idx}`);
+      setCidrV4(`100.64.${idx % 250}.0/24`);
+    } else {
+      setIfaceName(`wg${idx}`);
+      setCidrV4(`10.100.${idx % 250}.0/24`);
+    }
     setListenPort(String(51820 + idx));
-    const defaultNode = nodes.find((n) => n.status !== 'draining') || nodes[0];
+    const defaultNode = nodes.find((n) => n.id === nodeId) || nodes.find((n) => n.status !== 'draining') || nodes[0];
     if (defaultNode) {
       setNodeId(defaultNode.id);
       setPublicEndpoint(`${defaultNode.public_host}:${51820 + idx}`);
     }
+  };
+
+  const openCreateWizard = () => {
+    setDriverType('wireguard');
+    setEnablePublicDerp(false);
+    setEnableNatExit(false);
+    applyRecommendedDefaultsForDriver('wireguard');
     setCreateOpen(true);
   };
 
@@ -154,7 +169,14 @@ export function NetworksPage() {
         dns_servers: dnsList,
         mtu: Number(mtu) || 1420,
         isolation_mode: isolationMode,
-        enable_nat_exit: enableNatExit,
+        enable_nat_exit: driverType === 'wireguard' ? enableNatExit : false,
+        driver_meta:
+          driverType === 'headscale'
+            ? {
+                enable_public_derp: enablePublicDerp,
+                enable_magic_dns: true,
+              }
+            : undefined,
       });
       setCreateOpen(false);
       setName('');
@@ -227,20 +249,26 @@ export function NetworksPage() {
                       <span className="font-medium">{net.cidr_v4}</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-zinc-500">网关接口:</span>
+                      <span className="text-zinc-500">
+                        {net.driver_type === 'headscale' ? '实例标识:' : '网关接口:'}
+                      </span>
                       <span>
-                        {net.interface_name} ({net.gateway_ip_v4})
+                        {net.driver_type === 'headscale'
+                          ? net.interface_name
+                          : `${net.interface_name} (${net.gateway_ip_v4})`}
                       </span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-zinc-500">接入地址:</span>
+                      <span className="text-zinc-500">
+                        {net.driver_type === 'headscale' ? 'DERP 中继:' : '接入地址:'}
+                      </span>
                       <span className="truncate pl-2">{net.public_endpoint}</span>
                     </div>
                   </div>
 
                   {/* Driver Capability Chips */}
                   <div className="flex flex-wrap gap-1.5">
-                    <Badge tone="accent">{net.driver_type.toUpperCase()}</Badge>
+                    <Badge tone="accent">{formatDriverBadge(net.driver_type)}</Badge>
                     {net.enable_nat_exit && (
                       <Badge tone="warning">
                         <Globe className="h-3 w-3" /> 全局出口 NAT
@@ -299,7 +327,11 @@ export function NetworksPage() {
             <Select
               label="协议类型"
               value={driverType}
-              onChange={(e) => setDriverType(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setDriverType(next);
+                applyRecommendedDefaultsForDriver(next);
+              }}
               options={drivers.map((d) => ({
                 value: d.type,
                 label: d.enabled ? d.display_name : `${d.display_name} [规划中]`,
@@ -309,22 +341,22 @@ export function NetworksPage() {
 
           <div className="grid gap-3 sm:grid-cols-3">
             <Input
-              label="虚拟网卡名"
+              label={driverType === 'headscale' ? '实例标识' : '虚拟网卡名'}
               value={ifaceName}
               onChange={(e) => setIfaceName(e.target.value)}
-              placeholder="wg0"
+              placeholder={driverType === 'headscale' ? 'ts0' : 'wg0'}
               required
             />
             <Input
               label="IPv4 网段"
               value={cidrV4}
               onChange={(e) => setCidrV4(e.target.value)}
-              placeholder="10.100.0.0/24"
+              placeholder={driverType === 'headscale' ? '100.64.0.0/24' : '10.100.0.0/24'}
               required
             />
             <Input
               type="number"
-              label="监听端口"
+              label={driverType === 'headscale' ? 'DERP/STUN 端口' : '监听端口'}
               value={listenPort}
               onChange={(e) => {
                 setListenPort(e.target.value);
@@ -340,7 +372,7 @@ export function NetworksPage() {
           <div className="grid gap-3 sm:grid-cols-3">
             <div className="sm:col-span-2">
               <Input
-                label="接入地址"
+                label={driverType === 'headscale' ? 'DERP 中继地址' : '接入地址'}
                 value={publicEndpoint}
                 onChange={(e) => setPublicEndpoint(e.target.value)}
                 placeholder="hk01.example.com:51820"
@@ -373,11 +405,19 @@ export function NetworksPage() {
             />
           </div>
 
-          <Switch
-            checked={enableNatExit}
-            onChange={setEnableNatExit}
-            label="启用全局流量出口转发"
-          />
+          {driverType === 'headscale' ? (
+            <Switch
+              checked={enablePublicDerp}
+              onChange={setEnablePublicDerp}
+              label="启用官方公共 DERP 节点兜底"
+            />
+          ) : (
+            <Switch
+              checked={enableNatExit}
+              onChange={setEnableNatExit}
+              label="启用全局流量出口转发"
+            />
+          )}
 
           <ModalFooter>
             <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)}>

@@ -59,6 +59,16 @@ func NewRegistry(runtimeCaps protocol.NodeRuntimeCapabilities) *Registry {
 func (r *Registry) Register(drv NetworkDriver) {
 	r.mu.Lock()
 	r.drivers[drv.Type()] = drv
+	hasType := false
+	for _, dt := range r.runtimeCaps.SupportedDrivers {
+		if dt == drv.Type() {
+			hasType = true
+			break
+		}
+	}
+	if !hasType {
+		r.runtimeCaps.SupportedDrivers = append(r.runtimeCaps.SupportedDrivers, drv.Type())
+	}
 	r.mu.Unlock()
 }
 

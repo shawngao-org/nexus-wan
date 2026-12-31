@@ -11,7 +11,7 @@ use tracing::{info, warn};
 
 use nexuswan_core::control_api::{
     detect_host_identity, parse_enroll_input, ClientEnrollResult, ClientQuotaSnapshot,
-    ClientTunnelConfig, ControlPlaneClient, LanPeerEntry,
+    ClientSyncTelemetry, ClientTunnelConfig, ControlPlaneClient, LanPeerEntry,
 };
 use nexuswan_core::crypto::{generate_wireguard_keypair, LocalVault};
 use nexuswan_core::error::{ClientError, ClientResult};
@@ -135,9 +135,9 @@ impl HeadlessController {
         }
     }
 
-    /// Background autonomous control-plane sync loop (ticks every 5s, syncing active profile every 5..10s).
+    /// Background autonomous control-plane sync loop (ticks every 2s, syncing active profile every 5..10s, or 1.5s after Tailscale mesh startup).
     pub async fn run_background_sync_loop(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
-        let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        let mut ticker = tokio::time::interval(Duration::from_secs(2));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
@@ -148,23 +148,48 @@ impl HeadlessController {
                     }
                 }
                 _ = ticker.tick() => {
+                    let live_status = self.manager.status().await;
                     let due_profile_id = {
                         let guard = self.state.lock().await;
-                        let now = now_epoch_sec();
-                        guard.active_profile_id.as_ref().and_then(|id| {
-                            guard.profiles.iter().find(|p| &p.profile_id == id).and_then(|p| {
-                                let interval = p.sync_interval_sec.clamp(5, 10);
-                                if now.saturating_sub(p.last_synced_epoch_sec) >= interval {
-                                    Some(p.profile_id.clone())
-                                } else {
-                                    None
-                                }
+                        // Skip headless polling while a desktop GUI profile owns the active tunnel
+                        if live_status.connected
+                            && live_status.active_profile_id != guard.active_profile_id
+                        {
+                            None
+                        } else {
+                            let now = now_epoch_sec();
+                            guard.active_profile_id.as_ref().and_then(|id| {
+                                guard.profiles.iter().find(|p| &p.profile_id == id).and_then(|p| {
+                                    let interval = p.sync_interval_sec.clamp(5, 10);
+                                    if now >= p.last_synced_epoch_sec
+                                        && now.saturating_sub(p.last_synced_epoch_sec) >= interval
+                                    {
+                                        Some(p.profile_id.clone())
+                                    } else {
+                                        None
+                                    }
+                                })
                             })
-                        })
+                        }
                     };
 
                     if let Some(pid) = due_profile_id {
                         if let Err(err) = self.sync_profile_by_id(&pid, false).await {
+                            let err_msg = err.to_string();
+                            let is_revoked = err_msg.contains("凭证已失效")
+                                || err_msg.contains("已被管理员吊销");
+                            {
+                                let mut guard = self.state.lock().await;
+                                if let Some(p) = guard.profiles.iter_mut().find(|p| p.profile_id == pid) {
+                                    if is_revoked {
+                                        p.auto_connect = false;
+                                        p.last_synced_epoch_sec = now_epoch_sec().saturating_add(300);
+                                        let _ = self.persist_locked(&guard);
+                                    } else {
+                                        p.last_synced_epoch_sec = now_epoch_sec().saturating_add(20);
+                                    }
+                                }
+                            }
                             warn!(profile_id = %pid, error = %err, "Background headless sync warning");
                         }
                     }
@@ -459,6 +484,7 @@ impl HeadlessController {
             )));
         }
 
+        let is_mesh = public_spec.is_tailscale_mesh();
         self.manager
             .connect(DaemonTunnelSpec {
                 profile_id: profile_id.to_string(),
@@ -466,11 +492,19 @@ impl HeadlessController {
                 public: public_spec,
             })
             .await?;
+
+        if is_mesh {
+            // Schedule an immediate follow-up sync on the next 2s background tick once STUN response arrives
+            let mut guard = self.state.lock().await;
+            if let Some(p) = guard.profiles.iter_mut().find(|p| p.profile_id == profile_id) {
+                p.last_synced_epoch_sec = 0;
+            }
+        }
         Ok(())
     }
 
     async fn sync_profile_by_id(&self, profile_id: &str, force_refresh: bool) -> ClientResult<()> {
-        let (server_url, device_token, current_ver, auto_connect) = {
+        let (server_url, device_token, current_ver, current_topo_hash, is_mesh_profile, auto_connect) = {
             let guard = self.state.lock().await;
             let p = guard
                 .profiles
@@ -480,10 +514,18 @@ impl HeadlessController {
             let tok = self
                 .vault
                 .open_with_aad(&p.device_token_enc, &p.profile_id)?;
+            let is_mesh = p.config.driver_type.eq_ignore_ascii_case("headscale")
+                || p.config.driver_type.eq_ignore_ascii_case("tailscale");
             (
                 p.server_url.clone(),
                 tok,
                 if force_refresh { 0 } else { p.config.config_version },
+                if force_refresh {
+                    String::new()
+                } else {
+                    p.config.topology_hash.clone()
+                },
+                is_mesh,
                 p.auto_connect,
             )
         };
@@ -497,9 +539,35 @@ impl HeadlessController {
             Some(pre_is_connected)
         };
 
+        let telemetry_opt = if is_mesh_profile && pre_is_connected {
+            let live_m = self.manager.metrics().await;
+            Some(ClientSyncTelemetry {
+                topology_hash: if current_topo_hash.is_empty() {
+                    None
+                } else {
+                    Some(current_topo_hash)
+                } ,
+                disco_key: live_m.disco_public_key,
+                endpoints: live_m.discovered_endpoints,
+            })
+        } else if is_mesh_profile && !current_topo_hash.is_empty() {
+            Some(ClientSyncTelemetry {
+                topology_hash: Some(current_topo_hash),
+                disco_key: None,
+                endpoints: Vec::new(),
+            })
+        } else {
+            None
+        };
+
         let client = ControlPlaneClient::new(&server_url)?;
         let sync_res = client
-            .sync_tunnel(&device_token, current_ver, report_active)
+            .sync_tunnel_with_telemetry(
+                &device_token,
+                current_ver,
+                report_active,
+                telemetry_opt.as_ref(),
+            )
             .await?;
 
         let (version_changed, next_spec, private_key, quota_status) = {
@@ -514,6 +582,7 @@ impl HeadlessController {
             if !sync_res.up_to_date {
                 if let Some(new_cfg) = sync_res.config {
                     changed = new_cfg.config_version != p.config.config_version
+                        || new_cfg.topology_hash != p.config.topology_hash
                         || new_cfg.routed_subnets != p.config.routed_subnets
                         || new_cfg.gateway.allowed_ips != p.config.gateway.allowed_ips
                         || new_cfg.interface.dns != p.config.interface.dns;

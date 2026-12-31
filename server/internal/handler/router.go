@@ -50,6 +50,10 @@ func NewRouter(d RouterDeps) *gin.Engine {
 		return "/networks/" + c.Param("network_id")
 	}
 
+	// --- Official Tailscale ts2021 Coordination Endpoints (Root Paths Required by Tailscale Clients) ---
+	r.GET("/key", d.NetworkHandler.TailscaleKey)
+	r.POST("/ts2021", d.NetworkHandler.TailscaleNoiseUpgrade)
+
 	v1 := r.Group("/api/v1")
 
 	// --- Public & Agent/Client Special Auth Endpoints ---
@@ -116,6 +120,9 @@ func NewRouter(d RouterDeps) *gin.Engine {
 		authed.GET("/networks/:network_id/peers", d.NetworkHandler.ListPeers)
 		authed.POST("/networks/:network_id/peers", d.NetworkHandler.CreateStandardPeer)
 		authed.POST("/networks/:network_id/peers/enroll-token", d.NetworkHandler.CreateEnrollToken)
+		authed.POST("/networks/:network_id/tailscale/preauth-keys", d.NetworkHandler.CreateTailscalePreAuthKey)
+		authed.GET("/tailscale/auth/:ticket", d.NetworkHandler.GetTailscaleAuthTicket)
+		authed.POST("/tailscale/auth/:ticket/approve", d.NetworkHandler.ApproveTailscaleAuthTicket)
 		authed.PATCH("/peers/:peer_id", d.NetworkHandler.UpdatePeer)
 		authed.DELETE("/peers/:peer_id", d.NetworkHandler.DeletePeer)
 		authed.GET("/peers/:peer_id/traffic", d.NetworkHandler.GetPeerTraffic)

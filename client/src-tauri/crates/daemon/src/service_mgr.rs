@@ -1,8 +1,12 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 use tracing::info;
 
 use nexuswan_core::error::{ClientError, ClientResult};
+#[cfg(unix)]
+use nexuswan_core::ipc::UNIX_SOCKET_PATH;
 
 #[cfg(target_os = "macos")]
 const MACOS_PLIST_PATH: &str = "/Library/LaunchDaemons/io.nexuswan.daemon.plist";
@@ -10,8 +14,20 @@ const MACOS_PLIST_PATH: &str = "/Library/LaunchDaemons/io.nexuswan.daemon.plist"
 #[cfg(target_os = "linux")]
 const LINUX_UNIT_PATH: &str = "/etc/systemd/system/nexuswan-daemon.service";
 
-/// Installs and starts `nexuswan-daemon` as a persistent OS privileged background service.
+/// Installs (or atomically hot-upgrades) and starts `nexuswan-daemon` as a persistent OS privileged background service.
 pub fn install_system_service(authorized_uid: Option<u32>) -> ClientResult<()> {
+    // 1. Stop any currently running service instance cleanly BEFORE replacing executables
+    #[cfg(target_os = "macos")]
+    stop_macos_launchd_service();
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("sc.exe").args(["stop", "NexusWANDaemon"]).output();
+        let _ = Command::new("sc.exe").args(["delete", "NexusWANDaemon"]).output();
+        thread::sleep(Duration::from_millis(300));
+    }
+
+    // 2. Atomically install `nexuswan-daemon` (and sibling `nexuswan` CLI if bundled in `.app` / tarball)
     let exe_path = resolve_daemon_install_binary()?;
     let exe_str = exe_path.to_string_lossy();
 
@@ -49,27 +65,42 @@ pub fn install_system_service(authorized_uid: Option<u32>) -> ClientResult<()> {
 
         std::fs::write(MACOS_PLIST_PATH, plist)
             .map_err(|e| ClientError::ServiceInstallFailed(format!("写入 LaunchDaemon plist 失败: {e}")))?;
+        let _ = std::fs::remove_file(UNIX_SOCKET_PATH);
 
-        let _ = Command::new("/bin/launchctl")
-            .args(["bootout", "system/io.nexuswan.daemon"])
-            .output();
+        let mut bootstrapped = false;
+        for _ in 0..8 {
+            let status = Command::new("/bin/launchctl")
+                .args(["bootstrap", "system", MACOS_PLIST_PATH])
+                .status()
+                .map_err(|e| ClientError::ServiceInstallFailed(format!("执行 launchctl 失败: {e}")))?;
+            if status.success() {
+                bootstrapped = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
 
-        let status = Command::new("/bin/launchctl")
-            .args(["bootstrap", "system", MACOS_PLIST_PATH])
-            .status()
-            .map_err(|e| ClientError::ServiceInstallFailed(format!("执行 launchctl 失败: {e}")))?;
-
-        if !status.success() {
-            // Fallback for older macOS launchctl semantics
+        if !bootstrapped {
+            // Fallback for older macOS launchctl semantics or already-registered label
             let fallback = Command::new("/bin/launchctl")
                 .args(["load", "-w", MACOS_PLIST_PATH])
                 .status()
                 .map_err(|e| ClientError::ServiceInstallFailed(format!("执行 launchctl load 失败: {e}")))?;
             if !fallback.success() {
-                return Err(ClientError::ServiceInstallFailed(
-                    "launchctl 启动 io.nexuswan.daemon 失败".into(),
-                ));
+                let kick = Command::new("/bin/launchctl")
+                    .args(["kickstart", "-k", "system/io.nexuswan.daemon"])
+                    .status()
+                    .map_err(|e| ClientError::ServiceInstallFailed(format!("执行 launchctl kickstart 失败: {e}")))?;
+                if !kick.success() {
+                    return Err(ClientError::ServiceInstallFailed(
+                        "launchctl 启动 io.nexuswan.daemon 失败".into(),
+                    ));
+                }
             }
+        } else {
+            let _ = Command::new("/bin/launchctl")
+                .args(["kickstart", "system/io.nexuswan.daemon"])
+                .output();
         }
         info!("Installed and started macOS LaunchDaemon io.nexuswan.daemon");
     }
@@ -101,13 +132,16 @@ WantedBy=multi-user.target
             .map_err(|e| ClientError::ServiceInstallFailed(format!("写入 systemd unit 失败: {e}")))?;
 
         let _ = Command::new("systemctl").arg("daemon-reload").status();
+        let _ = Command::new("systemctl")
+            .args(["enable", "nexuswan-daemon.service"])
+            .status();
         let status = Command::new("systemctl")
-            .args(["enable", "--now", "nexuswan-daemon.service"])
+            .args(["restart", "nexuswan-daemon.service"])
             .status()
             .map_err(|e| ClientError::ServiceInstallFailed(format!("执行 systemctl 失败: {e}")))?;
         if !status.success() {
             return Err(ClientError::ServiceInstallFailed(
-                "systemctl enable --now nexuswan-daemon 失败".into(),
+                "systemctl restart nexuswan-daemon 失败".into(),
             ));
         }
         info!("Installed and started systemd service nexuswan-daemon.service");
@@ -116,9 +150,6 @@ WantedBy=multi-user.target
     #[cfg(target_os = "windows")]
     {
         let _ = authorized_uid;
-        let _ = Command::new("sc.exe").args(["stop", "NexusWANDaemon"]).output();
-        let _ = Command::new("sc.exe").args(["delete", "NexusWANDaemon"]).output();
-
         let bin_arg = format!("binPath= \"{exe_str}\"");
         let create = Command::new("sc.exe")
             .args([
@@ -142,6 +173,40 @@ WantedBy=multi-user.target
     }
 
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn stop_macos_launchd_service() {
+    let is_loaded = Command::new("/bin/launchctl")
+        .args(["print", "system/io.nexuswan.daemon"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !is_loaded {
+        return;
+    }
+
+    let out = Command::new("/bin/launchctl")
+        .args(["bootout", "system/io.nexuswan.daemon"])
+        .output();
+    if !out.map(|o| o.status.success()).unwrap_or(false) && Path::new(MACOS_PLIST_PATH).exists() {
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", "system", MACOS_PLIST_PATH])
+            .output();
+    }
+
+    // Wait up to 2.5s for launchd to complete service teardown so subsequent `bootstrap` never races
+    for _ in 0..25 {
+        let still_loaded = Command::new("/bin/launchctl")
+            .args(["print", "system/io.nexuswan.daemon"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !still_loaded {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Stops and removes the OS privileged background service.
@@ -174,8 +239,9 @@ pub fn uninstall_system_service() -> ClientResult<()> {
     Ok(())
 }
 
-/// Copies the running daemon binary into a root-owned immutable system path (`/usr/local/libexec` or `/usr/local/sbin`)
-/// so unprivileged processes cannot tamper with the executable after installation (preventing privilege escalation).
+/// Atomically copies the running daemon binary into a root-owned immutable system path
+/// (`/usr/local/libexec` or `/usr/local/sbin`) via temp-file + `rename` so running binaries
+/// and macOS Apple Silicon vnode code-signature caches are never corrupted in-place.
 fn resolve_daemon_install_binary() -> ClientResult<PathBuf> {
     let current = std::env::current_exe()
         .map_err(|e| ClientError::ServiceInstallFailed(format!("无法获取当前程序路径: {e}")))?;
@@ -186,11 +252,8 @@ fn resolve_daemon_install_binary() -> ClientResult<PathBuf> {
         std::fs::create_dir_all(&dest_dir)
             .map_err(|e| ClientError::ServiceInstallFailed(format!("创建 /usr/local/libexec 失败: {e}")))?;
         let dest = dest_dir.join("nexuswan-daemon");
-        if current != dest {
-            std::fs::copy(&current, &dest)
-                .map_err(|e| ClientError::ServiceInstallFailed(format!("复制守护进程二进制失败: {e}")))?;
-            set_root_executable_perms(&dest)?;
-        }
+        atomic_install_unix_executable(&current, &dest)?;
+        sync_sibling_cli_binary(&current, Path::new("/usr/local/bin/nexuswan"));
         return Ok(dest);
     }
 
@@ -200,11 +263,8 @@ fn resolve_daemon_install_binary() -> ClientResult<PathBuf> {
         std::fs::create_dir_all(&dest_dir)
             .map_err(|e| ClientError::ServiceInstallFailed(format!("创建 /usr/local/sbin 失败: {e}")))?;
         let dest = dest_dir.join("nexuswan-daemon");
-        if current != dest {
-            std::fs::copy(&current, &dest)
-                .map_err(|e| ClientError::ServiceInstallFailed(format!("复制守护进程二进制失败: {e}")))?;
-            set_root_executable_perms(&dest)?;
-        }
+        atomic_install_unix_executable(&current, &dest)?;
+        sync_sibling_cli_binary(&current, Path::new("/usr/local/bin/nexuswan"));
         return Ok(dest);
     }
 
@@ -224,7 +284,46 @@ fn resolve_daemon_install_binary() -> ClientResult<PathBuf> {
 }
 
 #[cfg(unix)]
-fn set_root_executable_perms(path: &PathBuf) -> ClientResult<()> {
+fn atomic_install_unix_executable(src: &Path, dest: &Path) -> ClientResult<()> {
+    if src == dest {
+        set_root_executable_perms(dest)?;
+        return Ok(());
+    }
+    let tmp = dest.with_extension(format!("install.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::copy(src, &tmp).map_err(|e| {
+        ClientError::ServiceInstallFailed(format!("复制程序二进制至 {tmp:?} 失败: {e}"))
+    })?;
+    if let Err(err) = set_root_executable_perms(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    std::fs::rename(&tmp, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        ClientError::ServiceInstallFailed(format!("原子替换 {dest:?} 失败: {e}"))
+    })?;
+    Ok(())
+}
+
+/// Best-effort sync of sibling `nexuswan` CLI when upgrading via `.app` bundle or tarball.
+#[cfg(unix)]
+fn sync_sibling_cli_binary(daemon_src: &Path, cli_dest: &Path) {
+    let Some(parent) = daemon_src.parent() else {
+        return;
+    };
+    let sibling_cli = parent.join("nexuswan");
+    if !sibling_cli.exists() || sibling_cli == cli_dest {
+        return;
+    }
+    if let Some(dest_dir) = cli_dest.parent() {
+        if std::fs::create_dir_all(dest_dir).is_ok() {
+            let _ = atomic_install_unix_executable(&sibling_cli, cli_dest);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn set_root_executable_perms(path: &Path) -> ClientResult<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
         .map_err(|e| ClientError::ServiceInstallFailed(format!("设置 0755 权限失败: {e}")))?;

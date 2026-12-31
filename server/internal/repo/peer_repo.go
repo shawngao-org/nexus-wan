@@ -37,6 +37,24 @@ func (r *PeerRepo) FindByDeviceTokenHash(ctx context.Context, tokenHash string) 
 	return &p, err
 }
 
+func (r *PeerRepo) FindByPublicKey(ctx context.Context, pubKey string) (*model.Peer, error) {
+	var p model.Peer
+	err := r.store.DB(ctx).Order("updated_at DESC").First(&p, "public_key = ?", pubKey).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	return &p, err
+}
+
+func (r *PeerRepo) FindByNetworkAndPublicKey(ctx context.Context, networkID, pubKey string) (*model.Peer, error) {
+	var p model.Peer
+	err := r.store.DB(ctx).First(&p, "network_id = ? AND public_key = ?", networkID, pubKey).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	return &p, err
+}
+
 func (r *PeerRepo) ListByNetworkPaginated(ctx context.Context, networkID string, ownerUserID string, keyword string, req PageRequest) (*PageResult[model.Peer], error) {
 	q := r.store.DB(ctx).Model(&model.Peer{}).Where("network_id = ?", networkID)
 	if ownerUserID != "" {
@@ -244,6 +262,7 @@ func (r *PeerRepo) MarkEnrollTokenUsed(ctx context.Context, id string, peerID st
 	now := time.Now().UTC()
 	return r.store.DB(ctx).Model(&model.EnrollToken{}).Where("id = ?", id).Updates(map[string]any{
 		"used_peer_id": peerID,
+		"used_count":   gorm.Expr("used_count + 1"),
 		"used_at":      now,
 		"updated_at":   now,
 	}).Error

@@ -21,17 +21,17 @@
 
 ## 这是什么
 
-NexusWAN 是一套基于 WireGuard 的自托管异地组网方案，把「管理面板 + 多地域网关节点 + 各平台客户端」整合到了一个仓库里，主要解决平时自建组网时常见的几个麻烦：
+NexusWAN 是一套支持 **WireGuard 与 Tailscale 双引擎**的自托管异地组网方案，把「管理面板 + 多地域网关/中继节点 + 各平台客户端」整合到了一个仓库里，主要解决平时自建组网时常见的几个麻烦：
 
-- 官方工具配置繁琐、改配置需要逐台机器手动改文件；
+- 官方工具配置繁琐、改配置需要逐台机器手动改文件，自建中继或协调服务门槛高；
 - 多台设备或几个朋友合租一台云服务器组网时，缺少按人限制设备数、带宽速率和流量的地方；
 - 访问家里或机房内网其他没装客户端的设备时，传统方案还要去宿主机开内核转发、写 `iptables` 规则。
 
 整套系统分为三个部分：
 
-1. **控制端与面板（`server` + `panel`）**：负责账号权限、专网拓扑编排、配置下发和流量统计，本身不需要网卡特权，普通 Docker 环境就能跑。
-2. **边缘网关节点（`agent`）**：部署在有公网 IP 的服务器上，主动连接控制端拉取配置，负责实际的 WireGuard 隧道转发、限速与访问控制。可以和控制端装在同一台机器，也可以分散部署在多台不同地区的机器上。
-3. **客户端（桌面端 / Android / Linux 命令行 / OpenWrt / Docker）**：通过一条一次性接入链接或面板账号就能直接入网，路由和网段变更会自动在后台热同步。
+1. **控制端与面板（`server` + `panel`）**：负责账号权限、专网拓扑编排、配置下发和流量统计，同时内置了兼容官方 Tailscale 客户端的 `ts2021` 协调服务（无需额外部署外部容器），本身不需要网卡特权，普通 Docker 环境就能跑。
+2. **边缘网关节点（`agent`）**：部署在有公网 IP 的服务器上，主动连接控制端拉取配置，按专网协议承担 **WireGuard 隧道转发/限速** 或 **Tailscale 私有 DERP TLS 中继 + STUN 打洞辅助**（自动签发并校验自签名证书指纹，纯 IP 节点免域名开箱即用）。可以和控制端装在同一台机器，也可以分散部署在多台不同地区的机器上。
+3. **客户端（NexusWAN 全平台客户端 + 官方 Tailscale 客户端）**：WireGuard 专网可通过本项目桌面端 / Android / CLI / Docker 一键接入；Tailscale 专网可直接使用各系统官方 Tailscale 客户端通过预授权密钥或浏览器交互登录入网。
 
 ---
 
@@ -76,17 +76,21 @@ docker compose up -d
 
 1. 在面板左侧进入 **「边缘节点」**，点击 **「新建节点」**，填好节点名称以及这台网关服务器的公网 IP 或域名。
 2. 创建后会直接弹出该节点专属的 `Docker Run` 和 `Docker Compose` 部署命令。
-3. 登录你的网关服务器（如果单机使用，直接在本机执行即可），粘贴命令运行，并在服务器防火墙/安全组放行对应的 **UDP 端口段**（默认 `51820-51830/udp`）。
+3. 登录你的网关服务器（如果单机使用，直接在本机执行即可），粘贴命令运行，并在服务器防火墙/安全组放行对应的 **UDP 与 TCP 端口段**（默认 `51820-51830/udp` 用于 WireGuard 隧道与 STUN 打洞，`51820-51830/tcp` 用于自建 Tailscale DERP 加密中继）。
 4. 几秒钟后面板上的节点状态变成「在线」，说明网关已经连上控制端。
 
 ---
 
 ### 3. 创建虚拟专网并接入设备
 
-1. 进入 **「虚拟专网」** 点击 **「新建专网」**，选择刚才上线的边缘节点，设置虚拟网段（例如 `10.100.0.0/24`）和监听端口（例如 `51820`）。
-2. 点进新建好的专网详情页，有两种方式添加设备：
-   - **使用本项目客户端（推荐）**：点击 **「生成接入码」**，复制生成的 `nexuswan://...` 接入链接或 `nxwe_...` 接入码，粘贴到客户端里即可自动完成密钥生成、IP 分配和连接，后续子网路由变更也会自动同步。
-   - **使用标准 WireGuard 客户端**：点击 **「添加设备」**（密钥在浏览器本地生成，私钥不会上传服务端），扫码或下载 `.conf` 配置文件导入官方 WireGuard 客户端（适合 iOS 等暂未提供独立客户端的平台）。
+1. 进入 **「虚拟专网」** 点击 **「新建专网」**，选择刚才上线的边缘节点及协议类型（**WireGuard** 或 **Tailscale**），设置虚拟网段和监听端口（例如 `51820`）。
+2. 点进新建好的专网详情页，根据协议类型添加设备：
+   - **WireGuard 专网 — 使用本项目客户端（推荐）**：点击 **「生成接入码」**，复制生成的 `nexuswan://...` 接入链接或 `nxwe_...` 接入码，粘贴到客户端里即可自动完成密钥生成、IP 分配和连接，后续子网路由变更也会自动同步。
+   - **WireGuard 专网 — 使用标准 WireGuard 客户端**：点击 **「添加设备」**（密钥在浏览器本地生成，私钥不会上传服务端），扫码或下载 `.conf` 配置文件导入官方 WireGuard 客户端。
+   - **Tailscale 专网 — 使用官方 Tailscale 客户端**：支持所有平台的官方 Tailscale 客户端实现点对点（P2P）直连与自建边缘 DERP 兜底中继：
+     - **预授权密钥一键接入**：点击 **「预授权密钥」** 生成单次或可重复使用的 `nxwts_...` 密钥，直接复制完整命令执行：`tailscale up --login-server=https://你的面板地址 --authkey=nxwts_... --accept-routes`。
+     - **浏览器交互式授权**：不带密钥直接执行 `tailscale up --login-server=https://你的面板地址 --accept-routes`（或在 iOS / Android / 桌面端填入自定义控制端地址），在浏览器打开终端输出的授权链接即可选择专网并批准入网。
+     - **上报子网路由**：终端执行 `--advertise-routes=192.168.50.0/24` 后，对应网段会自动出现在面板 **「子网路由」** 列表中，管理员一键开启即可向全网下发。
 
 ---
 
@@ -96,7 +100,7 @@ docker compose up -d
 
 ### 桌面端与移动端
 - **Windows（x64）**：运行安装包或解压便携版，粘贴接入链接或用面板账号登录选网即可连接。
-- **macOS（Apple Silicon / Intel）**：提供 `.dmg` 与 `.pkg` 图形安装包，首次连接会按提示注册本地后台守护服务，之后无需每次输密码。
+- **macOS（Apple Silicon / Intel）**：提供 `.dmg` 与 `.pkg` 图形安装包，首次连接会按提示注册本地后台守护服务，之后无需每次输密码；后续拖拽新版 `.dmg` 覆盖 `/Applications/NexusWAN.app` 升级时，客户端会自动校验二进制哈希并在界面顶部提示一键同步热更新后台 `nexuswan-daemon` 与 `nexuswan` CLI（使用 `.pkg` 安装包则会在安装阶段自动完成覆盖升级）。
   > **关于 macOS 未签名安全拦截的说明**：由于目前未附带 Apple 付费开发者证书公证签名，首次安装或打开客户端（以及后台守护进程）时，macOS 会提示「无法验证开发者 / 未打开」。请打开 **「系统设置 → 隐私与安全性」**，滑到底部安全性区域点击 **「仍要打开」/「允许运行」**（因包含主程序与守护进程等多个可执行组件，首次安装启动过程中可能需要**多次**前往系统设置点击允许）；你也可以在终端执行 `sudo spctl --master-disable`（macOS 15+ 为 `sudo spctl --global-disable`）将允许来源切换为 **「任何来源」**，或执行 `sudo xattr -rd com.apple.quarantine /Applications/NexusWAN.app` 直接移除隔离标记。
 - **Android（arm64-v8a）**：可在面板「客户端下载」页直接手机扫码下载 `.apk` 安装。
 
@@ -136,19 +140,23 @@ nexuswan up
 在面板下载安装 `nexuswan-cli` 的 `.deb` 包（或解压静态二进制包）后，常用命令如下：
 
 ```bash
-# 方式一：用面板生成的一次性接入链接直接入网（默认开启开机自连）
+# 方式一：用面板生成的接入链接直接入网（同时支持 WireGuard 接入码与 Tailscale 预授权密钥）
 sudo nexuswan join 'nexuswan://enroll?server=...'
 
-# 方式二：用面板账号密码交互式登录并选择专网（支持两步验证账号）
+# 方式二：用面板账号密码交互式登录并选择 WireGuard 或 Tailscale 专网（支持两步验证账号）
 sudo nexuswan login --server https://wan.example.com --user admin
 
-# 查看当前连接状态、分配 IP、实时速率与配额信息
+# 查看本机已注册的所有虚拟专网及当前连接状态、P2P 直连/DERP 状态与配额信息
+nexuswan list
 nexuswan status
 
 # 查看同专网其他设备在线状态并并发测试延迟
 nexuswan peers --ping
 
-# 临时断开隧道 / 重新连接
+# 按专网名称或 UUID 一键切换虚拟专网（若本机尚未注册该专网会自动引导认证接入）
+sudo nexuswan up "P2P"
+
+# 临时断开隧道 / 重新连接当前专网
 sudo nexuswan down
 sudo nexuswan up
 
@@ -221,6 +229,21 @@ docker exec nexuswan-client nexuswan status
       proxy_set_header Host $host;
       proxy_set_header X-Real-IP $remote_addr;
       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_read_timeout 3600s;
+      proxy_send_timeout 3600s;
+  }
+
+  # 3. Tailscale 官方客户端 ts2021 Noise 协议升级通道（使用 Tailscale 专网时必配）
+  location = /ts2021 {
+      proxy_pass http://127.0.0.1:8090;
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection "upgrade";
+      proxy_set_header Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $scheme;
+      proxy_buffering off;
       proxy_read_timeout 3600s;
       proxy_send_timeout 3600s;
   }

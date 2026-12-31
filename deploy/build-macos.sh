@@ -156,8 +156,6 @@ mkdir -p \
 ditto "${APP_BUNDLE}" "${PKG_ROOT}/Applications/${APP_NAME}.app"
 install -m 0755 "${APP_BUNDLE}/Contents/MacOS/nexuswan" "${PKG_ROOT}/usr/local/bin/nexuswan"
 install -m 0755 "${APP_BUNDLE}/Contents/MacOS/nexuswan-daemon" "${PKG_ROOT}/usr/local/libexec/nexuswan-daemon"
-codesign --force --sign - "${PKG_ROOT}/usr/local/bin/nexuswan"
-codesign --force --sign - "${PKG_ROOT}/usr/local/libexec/nexuswan-daemon"
 
 cat > "${PKG_SCRIPTS}/postinstall" <<'EOF'
 #!/bin/sh

@@ -29,6 +29,7 @@ export interface TunnelLiveMetrics {
   profile_id: string | null;
   interface_name: string | null;
   assigned_ip: string | null;
+  driver_type?: string;
   uptime_sec: number;
   rx_bytes: number;
   tx_bytes: number;
@@ -37,6 +38,10 @@ export interface TunnelLiveMetrics {
   last_handshake_ago_sec: number | null;
   handshake_rtt_ms: number | null;
   packet_loss_pct: number;
+  disco_public_key?: string | null;
+  discovered_endpoints?: string[];
+  derp_connected?: boolean;
+  p2p_direct_peers?: number;
 }
 
 export interface PeerPingResult {

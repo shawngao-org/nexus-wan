@@ -9,8 +9,8 @@ name = "nexuswan_android"
 crate-type = ["cdylib"]
 
 [dependencies]
-nexuswan-core = { path = "../core", default-features = false }
-boringtun = "0.7"
+nexuswan-core = { path = "../core", default-features = false, features = ["dataplane"] }
+boringtun.workspace = true
 jni = "0.21"
 serde.workspace = true
 serde_json.workspace = true

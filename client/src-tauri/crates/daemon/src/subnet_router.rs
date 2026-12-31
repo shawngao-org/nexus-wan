@@ -17,6 +17,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info};
 
+use nexuswan_core::disco_stun::{is_disco_packet, is_stun_packet};
 use nexuswan_core::net_probe::ping_ip_once;
 
 use crate::net_routes::parse_ipv4_cidr;
@@ -738,6 +739,10 @@ async fn run_udp_nat_task(
                     continue;
                 }
                 let payload = &udp[8..udp_len];
+                // Never forward underlay Tailscale Disco or STUN probes through the inner subnet router NAT!
+                if is_disco_packet(payload) || is_stun_packet(payload) {
+                    continue;
+                }
                 let key = (src_ip, src_port);
 
                 let sock = if let Some(existing) = sessions.get(&key) {

@@ -1,10 +1,17 @@
-use std::time::Duration;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex as StdMutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::control_api::{ClientQuotaSnapshot, ClientTunnelConfig, LanPeerEntry};
 use crate::error::{ClientError, ClientResult};
+pub use crate::mesh_types::{
+    CompiledFirewallRuleSpec, DerpRelaySpec, MeshPeerSpec, PublicTunnelSpec,
+};
 
 /// Maximum IPC binary frame size (256 KiB).
 /// Using raw u32-big-endian length-prefixed frames completely defeats browser HTTP SSRF / DNS-rebinding attacks!
@@ -17,24 +24,6 @@ pub const WINDOWS_LOOPBACK_ADDR: &str = "127.0.0.1:39993";
 
 #[cfg(windows)]
 pub const WINDOWS_SECRET_PATH: &str = r"C:\ProgramData\NexusWAN\ipc.secret";
-
-/// Public tunnel parameters received from NexusWAN Server (shared with React frontend).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PublicTunnelSpec {
-    pub network_id: String,
-    pub network_name: String,
-    pub config_version: i32,
-    pub addresses: Vec<String>,
-    pub dns: Vec<String>,
-    pub mtu: u16,
-    pub server_public_key: String,
-    pub preshared_key: Option<String>,
-    pub endpoint: String,
-    pub allowed_ips: Vec<String>,
-    #[serde(default)]
-    pub routed_subnets: Vec<String>,
-    pub persistent_keepalive: u16,
-}
 
 /// Complete tunnel specification sent over authenticated local IPC to `nexuswan-daemon`.
 /// The client's private_key is injected inside the Tauri Rust host or Daemon store and NEVER exposed to Webview JavaScript.
@@ -54,6 +43,122 @@ pub struct DaemonStatusReport {
     pub active_network_name: Option<String>,
     pub interface_name: Option<String>,
     pub assigned_ip: Option<String>,
+    #[serde(default)]
+    pub binary_sha256: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub needs_upgrade: bool,
+}
+
+pub fn daemon_capabilities() -> Vec<String> {
+    vec!["wireguard".to_string(), "headscale".to_string()]
+}
+
+/// Streams a file in 64 KiB chunks and returns its lowercase SHA-256 hex digest.
+pub fn compute_file_sha256_hex(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Returns the cached SHA-256 digest of the currently running executable.
+pub fn current_executable_sha256() -> &'static str {
+    static SELF_HASH: OnceLock<String> = OnceLock::new();
+    SELF_HASH
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| compute_file_sha256_hex(&p))
+                .unwrap_or_default()
+        })
+        .as_str()
+}
+
+/// Locates a bundled `nexuswan-daemon` binary shipped alongside the GUI or CLI executable
+/// (e.g. `/Applications/NexusWAN.app/Contents/MacOS/nexuswan-daemon` or portable tarball dir).
+pub fn locate_bundled_daemon_binary() -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "nexuswan-daemon.exe"
+    } else {
+        "nexuswan-daemon"
+    };
+    let current_exe = std::env::current_exe().ok()?;
+    let dir = current_exe.parent()?;
+    let sibling = dir.join(bin_name);
+    if sibling.exists() && sibling != current_exe {
+        return Some(sibling);
+    }
+    let resources = dir.join("../Resources").join(bin_name);
+    if resources.exists() {
+        return Some(resources);
+    }
+    None
+}
+
+/// Computes the SHA-256 of the bundled `nexuswan-daemon` binary, cached by `(path, len, mtime)`
+/// so repeated 1-second UI polls incur zero disk reads while still detecting in-place `.app` updates.
+pub fn bundled_daemon_sha256() -> Option<String> {
+    type CacheKey = (PathBuf, u64, Option<SystemTime>);
+    static CACHE: OnceLock<StdMutex<Option<(CacheKey, String)>>> = OnceLock::new();
+
+    let bundled = locate_bundled_daemon_binary()?;
+    let meta = std::fs::metadata(&bundled).ok()?;
+    let key: CacheKey = (bundled.clone(), meta.len(), meta.modified().ok());
+
+    let lock = CACHE.get_or_init(|| StdMutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((cached_key, cached_hash)) = guard.as_ref() {
+            if *cached_key == key {
+                return Some(cached_hash.clone());
+            }
+        }
+    }
+
+    let computed = compute_file_sha256_hex(&bundled)?;
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((key, computed.clone()));
+    }
+    Some(computed)
+}
+
+/// Determines whether a running `nexuswan-daemon` is older than or mismatched with the caller's bundled daemon/version.
+pub fn is_daemon_report_outdated(
+    report: &DaemonStatusReport,
+    expected_version: &str,
+    bundled_sha256: Option<&str>,
+) -> bool {
+    if !report.running {
+        return false;
+    }
+    if let Some(expected_hash) = bundled_sha256.filter(|h| !h.is_empty()) {
+        if report.binary_sha256 != expected_hash {
+            return true;
+        }
+    }
+    if report.version != expected_version {
+        return true;
+    }
+    if !report.capabilities.iter().any(|c| c == "headscale") {
+        return true;
+    }
+    false
+}
+
+/// Evaluates and populates `report.needs_upgrade` against the caller's version and bundled daemon digest.
+pub fn evaluate_daemon_upgrade_flag(report: &mut DaemonStatusReport, expected_version: &str) {
+    let bundled_hash = bundled_daemon_sha256();
+    report.needs_upgrade =
+        is_daemon_report_outdated(report, expected_version, bundled_hash.as_deref());
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -62,6 +167,8 @@ pub struct TunnelLiveMetrics {
     pub profile_id: Option<String>,
     pub interface_name: Option<String>,
     pub assigned_ip: Option<String>,
+    #[serde(default)]
+    pub driver_type: String,
     pub uptime_sec: u64,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -70,6 +177,14 @@ pub struct TunnelLiveMetrics {
     pub last_handshake_ago_sec: Option<u64>,
     pub handshake_rtt_ms: Option<u32>,
     pub packet_loss_pct: f32,
+    #[serde(default)]
+    pub disco_public_key: Option<String>,
+    #[serde(default)]
+    pub discovered_endpoints: Vec<String>,
+    #[serde(default)]
+    pub derp_connected: bool,
+    #[serde(default)]
+    pub p2p_direct_peers: u32,
 }
 
 // --- Headless CLI Autonomous Management Payloads ---
@@ -251,7 +366,10 @@ pub async fn send_daemon_request(request: DaemonRequest) -> ClientResult<DaemonR
 /// Queries daemon status gracefully, returning `running: false` instead of throwing when daemon is offline.
 pub async fn query_daemon_status_graceful() -> DaemonStatusReport {
     match send_daemon_request(DaemonRequest::Status).await {
-        Ok(DaemonResponse::OkStatus(report)) => report,
+        Ok(DaemonResponse::OkStatus(mut report)) => {
+            evaluate_daemon_upgrade_flag(&mut report, env!("CARGO_PKG_VERSION"));
+            report
+        }
         _ => DaemonStatusReport {
             running: false,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -260,6 +378,9 @@ pub async fn query_daemon_status_graceful() -> DaemonStatusReport {
             active_network_name: None,
             interface_name: None,
             assigned_ip: None,
+            binary_sha256: String::new(),
+            capabilities: Vec::new(),
+            needs_upgrade: false,
         },
     }
 }

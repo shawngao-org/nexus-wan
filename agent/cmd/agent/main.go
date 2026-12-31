@@ -10,6 +10,7 @@ import (
 	"github.com/nexuswan/nexuswan/agent/internal/collector"
 	"github.com/nexuswan/nexuswan/agent/internal/config"
 	"github.com/nexuswan/nexuswan/agent/internal/driver"
+	"github.com/nexuswan/nexuswan/agent/internal/driver/tailscale"
 	"github.com/nexuswan/nexuswan/agent/internal/driver/wireguard"
 	"github.com/nexuswan/nexuswan/agent/internal/reconciler"
 	"github.com/nexuswan/nexuswan/agent/internal/state"
@@ -42,9 +43,15 @@ func main() {
 		log.Error("failed to initialize WireGuard data-plane driver", slog.Any("error", err))
 		os.Exit(1)
 	}
+	tsDriver, err := tailscale.NewDriver(cfg.DryRun, log)
+	if err != nil {
+		log.Error("failed to initialize Tailscale DERP/STUN driver", slog.Any("error", err))
+		os.Exit(1)
+	}
 
 	registry := driver.NewRegistry(runtimeCaps)
 	registry.Register(wgDriver)
+	registry.Register(tsDriver)
 	defer registry.CloseAll()
 
 	log.Info("probed Edge Agent data-plane capabilities",

@@ -1,5 +1,5 @@
 import React, { Suspense, lazy } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { Privileges } from '@nexuswan/shared';
 import { EmptyState, usePermission } from '@nexuswan/ui';
 import { useAuth } from '../context/AuthContext';
@@ -16,6 +16,7 @@ const DownloadsPage = lazy(() =>
 import { OverviewPage } from '../features/dashboard/OverviewPage';
 import { NetworkDetailPage } from '../features/networks/NetworkDetailPage';
 import { NetworksPage } from '../features/networks/NetworksPage';
+import { TailscaleAuthPage } from '../features/networks/TailscaleAuthPage';
 import { NodesPage } from '../features/nodes/NodesPage';
 import { RedeemPage } from '../features/redeem/RedeemPage';
 import { SystemPage } from '../features/system/SystemPage';
@@ -37,6 +38,7 @@ function RoutePermissionGate({
 function AuthenticatedRoutes() {
   const { user, initializing } = useAuth();
   const { can, canAnyUnder, tree } = usePermission();
+  const location = useLocation();
 
   if (initializing) {
     return (
@@ -50,13 +52,22 @@ function AuthenticatedRoutes() {
   }
 
   if (!user) {
+    const requestedPath = `${location.pathname}${location.search}`;
+    const loginTarget =
+      location.pathname !== '/login' && location.pathname !== '/'
+        ? `/login?redirect=${encodeURIComponent(requestedPath)}`
+        : '/login';
     return (
       <Routes>
         <Route path="/login" element={<LoginPage />} />
-        <Route path="*" element={<Navigate to="/login" replace />} />
+        <Route path="*" element={<Navigate to={loginTarget} replace />} />
       </Routes>
     );
   }
+
+  const rawRedirect = new URLSearchParams(location.search).get('redirect') || '';
+  const postLoginTarget =
+    rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') ? rawRedirect : '/';
 
   const hasAnyPermModify = tree
     ? Object.values(tree).some((privs) => privs.includes(Privileges.AccessPermModify))
@@ -64,9 +75,10 @@ function AuthenticatedRoutes() {
 
   return (
     <Routes>
-      <Route path="/login" element={<Navigate to="/" replace />} />
+      <Route path="/login" element={<Navigate to={postLoginTarget} replace />} />
       <Route element={<ConsoleLayout />}>
         <Route path="/" element={<OverviewPage />} />
+        <Route path="/tailscale/auth/:ticket" element={<TailscaleAuthPage />} />
 
         <Route
           path="/nodes"
