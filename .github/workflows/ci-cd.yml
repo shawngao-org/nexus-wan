@@ -553,12 +553,14 @@ jobs:
       - name: Download all compiled client packages
         uses: actions/download-artifact@v4
         with:
-          path: dist-artifacts
-          merge-multiple: true
+          pattern: client-*
+          path: dist-artifacts-raw
 
       - name: Generate unified SHA256SUMS.txt & Release Notes
         run: |
           set -euo pipefail
+          mkdir -p dist-artifacts
+          find dist-artifacts-raw -type f -exec mv -t dist-artifacts/ {} +
           cd dist-artifacts
           sha256sum * | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
