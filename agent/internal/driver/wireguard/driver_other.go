@@ -12,7 +12,7 @@ import (
 	"github.com/nexuswan/nexuswan/packages/go-pkg/protocol"
 )
 
-const AgentVersion = "0.1.1"
+const AgentVersion = "0.1.2"
 
 // Driver provides a clean simulation adapter on non-Linux developer workstations (macOS / Windows)
 // while still validating nftables & tc batch script generation identically to production Linux.
