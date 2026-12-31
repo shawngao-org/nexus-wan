@@ -9,7 +9,7 @@ import { Badge, Button, Input, useToast } from '@nexuswan/ui';
 import { extractErrorMessage } from '../../components/PageHeader';
 import { useAuth } from '../../context/AuthContext';
 
-const DEFAULT_CLIENT_VERSION = '0.1.2';
+const DEFAULT_CLIENT_VERSION = '0.1.3';
 
 const BUILTIN_DEFAULT_URLS: Record<string, string> = {
   'linux-deb-cli-x64': `/downloads/linux-amd64/nexuswan-cli_${DEFAULT_CLIENT_VERSION}_amd64.deb`,
