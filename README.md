@@ -17,6 +17,10 @@
 >
 > **Any unauthorized, improper, or unlawful use in violation of applicable local laws and regulations is strictly prohibited** (including but not limited to unlawful cross-border proxying, unlicensed commercial network services, unauthorized network intrusion, or distribution of illegal content). All consequences and legal liabilities arising from improper use rest solely with the user; the project authors and contributors assume no liability whatsoever.
 
+> **Trademark & Non-Affiliation Notice**
+>
+> NexusWAN is an independent third-party open-source project and **is not affiliated with, endorsed by, sponsored by, or officially connected with Tailscale Inc. in any way**. "Tailscale" is a trademark of Tailscale Inc. (and "WireGuard" is a registered trademark of Jason A. Donenfeld); all references are strictly for describing protocol and client interoperability.
+
 ---
 
 ## What Is NexusWAN?
