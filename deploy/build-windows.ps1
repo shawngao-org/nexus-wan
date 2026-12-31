@@ -53,9 +53,12 @@ try {
                 "target/$RustTarget/release/wintun.dll"          = "wintun.dll"
             }
         }
-    } | ConvertTo-Json -Depth 5 -Compress
+    } | ConvertTo-Json -Depth 5
 
-    npx --yes @tauri-apps/cli@^2.2.0 build --target $RustTarget --bundles nsis,msi --config $ExtraConfig
+    $ExtraConfigPath = Join-Path $WorkDir "tauri.windows.override.json"
+    [System.IO.File]::WriteAllText($ExtraConfigPath, $ExtraConfig, [System.Text.UTF8Encoding]::new($false))
+
+    npx --yes @tauri-apps/cli@^2.2.0 build --target $RustTarget --bundles nsis,msi --config $ExtraConfigPath
     if ($LASTEXITCODE -ne 0) { throw "tauri build failed" }
     Pop-Location
 
