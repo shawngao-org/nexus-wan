@@ -449,7 +449,7 @@ func (s *SystemService) ListAuditLogs(
 	}, pageReq)
 }
 
-const defaultClientReleaseVersion = "0.1.0"
+const defaultClientReleaseVersion = "0.1.1"
 
 func defaultClientDownloadsCatalog() ClientDownloadsConfig {
 	ver := defaultClientReleaseVersion
