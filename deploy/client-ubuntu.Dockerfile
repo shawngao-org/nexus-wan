@@ -1,7 +1,7 @@
 # ==============================================================================
 # Stage 1: Build @nexuswan/client React Frontend Bundle
 # ==============================================================================
-FROM node:20-alpine AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:20-alpine AS frontend-builder
 
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable
