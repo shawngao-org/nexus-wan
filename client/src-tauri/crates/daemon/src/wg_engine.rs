@@ -12,6 +12,7 @@ use tracing::{debug, error, info, warn};
 use tun::AbstractDevice;
 
 use nexuswan_core::crypto::decode_key_32;
+use nexuswan_core::derp_client::{create_physical_socket_protector, SocketProtector};
 use nexuswan_core::error::{ClientError, ClientResult};
 use nexuswan_core::ipc::{
     current_executable_sha256, daemon_capabilities, DaemonStatusReport, DaemonTunnelSpec,
@@ -172,6 +173,15 @@ impl TunnelManager {
             .await
             .map_err(|e| ClientError::TunnelError(format!("绑定 UDP 套接字失败: {e}")))?;
 
+        let socket_protector = create_physical_socket_protector();
+        #[cfg(unix)]
+        if is_mesh || !nexuswan_core::disco_stun::is_local_host_ip(endpoint_addr.ip()) {
+            if let Some(ref protect_fn) = socket_protector {
+                use std::os::fd::AsRawFd;
+                let _ = protect_fn(udp.as_raw_fd());
+            }
+        }
+
         let applied_routes = match apply_routes_and_dns(
             &interface_name,
             assigned_ipv4,
@@ -223,6 +233,7 @@ impl TunnelManager {
                 topo_rx,
                 routed_subnets_rx,
                 Arc::clone(&metrics),
+                socket_protector,
                 stop_rx,
             ));
             info!(
@@ -385,6 +396,7 @@ async fn run_daemon_mesh_adapter_loop(
     topology_rx: watch::Receiver<Arc<PublicTunnelSpec>>,
     routed_subnets_rx: watch::Receiver<Arc<Vec<Ipv4Subnet>>>,
     metrics: Arc<RwLock<TunnelLiveMetrics>>,
+    protector: Option<SocketProtector>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let started_at = Instant::now();
@@ -403,7 +415,7 @@ async fn run_daemon_mesh_adapter_loop(
         tun_out_rx,
         tun_in_tx,
         Arc::clone(&shared_telemetry),
-        None,
+        protector,
         stop_rx.clone(),
     ));
 

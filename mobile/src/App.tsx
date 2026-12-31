@@ -18,6 +18,7 @@ import {
   createScopedApiClient,
   loadStoredActiveProfileId,
   loadStoredProfiles,
+  mergePreservedMeshPeerEndpoints,
   saveStoredActiveProfileId,
   saveStoredProfiles,
   toPublicTunnelSpec,
@@ -196,15 +197,16 @@ function MobileWorkspace() {
         let configChanged = false;
         let topologyChanged = false;
         if (!res.up_to_date && res.config) {
+          const merged = mergePreservedMeshPeerEndpoints(res.config, target.config);
           configChanged =
-            res.config.config_version !== target.config.config_version ||
-            JSON.stringify(res.config.gateway.allowed_ips) !==
+            merged.config_version !== target.config.config_version ||
+            JSON.stringify(merged.gateway.allowed_ips) !==
               JSON.stringify(target.config.gateway.allowed_ips) ||
-            JSON.stringify(res.config.interface.dns) !==
+            JSON.stringify(merged.interface.dns) !==
               JSON.stringify(target.config.interface.dns);
           topologyChanged =
-            (res.config.topology_hash || '') !== (target.config.topology_hash || '');
-          nextConfig = res.config;
+            (merged.topology_hash || '') !== (target.config.topology_hash || '');
+          nextConfig = merged;
         }
 
         const updated: EnrolledProfile = {
@@ -239,13 +241,14 @@ function MobileWorkspace() {
 
         if (
           (configChanged || topologyChanged) &&
-          vpnStatus.connected &&
-          vpnStatus.active_profile_id === target.profile_id
+          vpnStatusRef.current.connected &&
+          vpnStatusRef.current.active_profile_id === target.profile_id
         ) {
           const st = await vpnBridge.hotReloadTunnel(
             target.profile_id,
             toPublicTunnelSpec(nextConfig),
           );
+          vpnStatusRef.current = st;
           setVpnStatus(st);
           if (configChanged) {
             toast.success(`路由配置已热更新至 v${nextConfig.config_version}`);

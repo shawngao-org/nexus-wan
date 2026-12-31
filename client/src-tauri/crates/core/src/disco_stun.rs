@@ -474,6 +474,58 @@ pub fn is_virtual_or_bridge_ifname(name: &str) -> bool {
     false
 }
 
+/// Returns `true` if `ip` is loopback or assigned to one of this host's own active network
+/// interfaces. On Linux and macOS, traffic to a local host IP is routed via the kernel's `local`
+/// loopback table (`lo` / `lo0`), which must NOT be forced onto an external NIC via
+/// `SO_BINDTODEVICE` / `IP_BOUND_IF` (e.g. when a host runs both `nexuswan-agent` DERP/WG and
+/// `nexuswan-daemon` client on the same machine).
+pub fn is_local_host_ip(ip: IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
+            return false;
+        }
+        let mut found = false;
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if (ifa.ifa_flags as i32 & libc::IFF_UP) != 0 && !ifa.ifa_addr.is_null() {
+                let fam = (*ifa.ifa_addr).sa_family as i32;
+                match ip {
+                    IpAddr::V4(v4) if fam == libc::AF_INET => {
+                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let addr_v4 = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        if addr_v4 == v4 {
+                            found = true;
+                            break;
+                        }
+                    }
+                    IpAddr::V6(v6) if fam == libc::AF_INET6 => {
+                        let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                        let addr_v6 = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                        if addr_v6 == v6 {
+                            found = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+        return found;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 #[cfg(all(unix, not(target_os = "android")))]
 fn enumerate_unix_ifaddrs_ipv4(exclude_tun_ip: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
     let mut out = Vec::new();

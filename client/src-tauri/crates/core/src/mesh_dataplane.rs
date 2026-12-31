@@ -24,9 +24,9 @@ use crate::mesh_types::{
 };
 
 const MAX_PACKET_BUF: usize = 65536;
-const DIRECT_PATH_LEASE: Duration = Duration::from_secs(28);
-const DISCO_PROBE_COOLDOWN: Duration = Duration::from_secs(4);
-const DISCO_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const DIRECT_PATH_LEASE: Duration = Duration::from_secs(45);
+const DISCO_PROBE_COOLDOWN: Duration = Duration::from_secs(3);
+const DISCO_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const FLOW_CACHE_TTL: Duration = Duration::from_secs(65);
 
 #[derive(Debug, Clone, Copy)]
@@ -437,57 +437,52 @@ impl MeshState {
             }
         }
 
-        for raw in &spec.allowed_ips {
-            let trimmed = raw.trim();
-            if trimmed == "0.0.0.0/0" || trimmed == "::/0" {
-                has_default_exit_route = true;
-                continue;
-            }
-            if let Some(pfx) = Ipv4Prefix::parse(trimmed) {
-                if pfx.prefix_len == 0 {
-                    has_default_exit_route = true;
-                } else {
-                    push_unique(pfx);
-                }
-            }
-        }
-
+        // Always exclude peers' virtual overlay /32 IPs from outer underlay endpoints.
         for mp in &spec.mesh_peers {
             if let Some(self_ip) = Ipv4Prefix::parse(&mp.assigned_ip_v4) {
                 if self_ip.prefix_len > 0 {
                     push_unique(self_ip);
                 }
             }
-            for raw in &mp.allowed_ips {
+        }
+
+        // Only block physical LAN subnet routes (`spec.allowed_ips` / `mp.allowed_ips`) when the outer
+        // UDP socket is NOT bound/protected to a physical NIC (`!self.has_socket_protector`).
+        // When `has_socket_protector` is true (macOS `IP_BOUND_IF`, Linux `SO_BINDTODEVICE`, Android
+        // `VpnService.protect`), outer WireGuard/Disco UDP frames bypass the virtual TUN routing table,
+        // allowing Direct P2P to a single-NIC Subnet Router (e.g. `192.168.100.107` advertising `192.168.100.0/24`)!
+        if !self.has_socket_protector {
+            for raw in &spec.allowed_ips {
                 let trimmed = raw.trim();
                 if trimmed == "0.0.0.0/0" || trimmed == "::/0" {
+                    has_default_exit_route = true;
                     continue;
                 }
                 if let Some(pfx) = Ipv4Prefix::parse(trimmed) {
-                    if pfx.prefix_len > 0 {
+                    if pfx.prefix_len == 0 {
+                        has_default_exit_route = true;
+                    } else {
                         push_unique(pfx);
+                    }
+                }
+            }
+            for mp in &spec.mesh_peers {
+                for raw in &mp.allowed_ips {
+                    let trimmed = raw.trim();
+                    if trimmed == "0.0.0.0/0" || trimmed == "::/0" {
+                        continue;
+                    }
+                    if let Some(pfx) = Ipv4Prefix::parse(trimmed) {
+                        if pfx.prefix_len > 0 {
+                            push_unique(pfx);
+                        }
                     }
                 }
             }
         }
 
-        let mut self_routed: Vec<Ipv4Prefix> = Vec::new();
-        for raw in &spec.routed_subnets {
-            if let Some(pfx) = Ipv4Prefix::parse(raw) {
-                if pfx.prefix_len > 0
-                    && !self_routed
-                        .iter()
-                        .any(|x| x.network == pfx.network && x.prefix_len == pfx.prefix_len)
-                {
-                    self_routed.push(pfx);
-                }
-            }
-        }
-
         self.tunnel_routed_prefixes = tunnel_pfxs;
-        self.self_routed_prefixes = self_routed;
-        // On desktop/server OSes without Android VpnService.protect(), a `0.0.0.0/0` Exit Node route installs
-        // `0.0.0.0/1` + `128.0.0.0/1` onto the TUN device with a `/32` physical bypass ONLY for the DERP server.
+        self.self_routed_prefixes.clear();
         self.block_all_direct_underlay = has_default_exit_route && !self.has_socket_protector;
     }
 
@@ -791,6 +786,12 @@ pub async fn run_mesh_dataplane_loop(
     let initial_spec = topology_rx.borrow().clone();
 
     let has_protector = protector.is_some();
+    let udp_protector = protector.clone();
+    #[cfg(unix)]
+    if let Some(ref protect_fn) = udp_protector {
+        use std::os::fd::AsRawFd;
+        let _ = protect_fn(udp.as_raw_fd());
+    }
     let (derp_spec_tx, derp_spec_rx) = watch::channel(initial_spec.derp_relay.clone());
     let (derp_in_tx, mut derp_in_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(4096);
     let derp_handle = spawn_derp_client(
@@ -934,12 +935,14 @@ pub async fn run_mesh_dataplane_loop(
                     }
                 }
                 if let Some(enc_pkt) = to_send {
+                    let derp_up = derp_handle.connected.load(Ordering::Relaxed);
                     dispatch_encrypted_to_peer(
                         &mut state,
                         peer_pub,
                         &enc_pkt,
                         &udp,
                         &derp_handle.outbound_tx,
+                        derp_up,
                         now,
                     )
                     .await;
@@ -1047,12 +1050,14 @@ pub async fn run_mesh_dataplane_loop(
                     }
 
                     if let Some(pkt) = timer_pkt {
+                        let derp_up = derp_handle.connected.load(Ordering::Relaxed);
                         dispatch_encrypted_to_peer(
                             &mut state,
                             pk,
                             &pkt,
                             &udp,
                             &derp_handle.outbound_tx,
+                            derp_up,
                             now,
                         )
                         .await;
@@ -1064,8 +1069,13 @@ pub async fn run_mesh_dataplane_loop(
                 }
             }
 
-            // 25s periodic STUN refresh (maintains NAT mapping & adapts to Wi-Fi/5G IP roam)
+            // 25s periodic STUN refresh (maintains NAT mapping & adapts to Wi-Fi/5G/Ethernet NIC roam)
             _ = stun_timer.tick() => {
+                #[cfg(unix)]
+                if let Some(ref protect_fn) = udp_protector {
+                    use std::os::fd::AsRawFd;
+                    let _ = protect_fn(udp.as_raw_fd());
+                }
                 state.refresh_discovered_endpoints();
                 if let Some(stun_addr) = state.stun_target {
                     let (tx_id, req_pkt) = build_stun_binding_request();
@@ -1137,12 +1147,17 @@ async fn dispatch_encrypted_to_peer(
     encrypted: &[u8],
     udp: &UdpSocket,
     derp_tx: &mpsc::Sender<([u8; 32], Vec<u8>)>,
+    derp_connected: bool,
     now: Instant,
 ) {
     let mut direct_target: Option<SocketAddr> = None;
+    let mut stale_best_addr: Option<SocketAddr> = None;
+    let mut all_known_eps: Vec<SocketAddr> = Vec::new();
     let mut probe_plan: Option<(Option<[u8; 32]>, Vec<SocketAddr>)> = None;
 
     if let Some(peer) = state.peers_by_pub.get_mut(&peer_pub) {
+        stale_best_addr = peer.best_addr.map(|(a, _)| a);
+        all_known_eps = peer.known_endpoints.clone();
         if let Some(addr) = peer.has_active_direct_path(now) {
             direct_target = Some(addr);
         } else {
@@ -1160,9 +1175,8 @@ async fn dispatch_encrypted_to_peer(
     if let Some(addr) = direct_target {
         if state.is_allowed_underlay_endpoint(addr) {
             let _ = udp.send_to(encrypted, addr).await;
-            // Mirror tiny WireGuard Handshake packets (Type 1/2) over DERP as well so a dead UDP NAT mapping
-            // never stalls key negotiation while bulk data frames (Type 4) flow purely over Direct UDP.
-            if matches!(encrypted.first(), Some(1 | 2)) {
+            // Mirror tiny WireGuard Handshake packets (Type 1/2) over DERP only when DERP is actually online.
+            if derp_connected && matches!(encrypted.first(), Some(1 | 2)) {
                 let _ = derp_tx.try_send((peer_pub, encrypted.to_vec()));
             }
             return;
@@ -1170,10 +1184,30 @@ async fn dispatch_encrypted_to_peer(
         state.quarantine_looped_endpoint(addr);
     }
 
-    // Immediate 0ms DERP relay fallback so the very first packet gets delivered without waiting for NAT hole-punching
-    let _ = derp_tx.try_send((peer_pub, encrypted.to_vec()));
+    if derp_connected {
+        // Immediate 0ms DERP relay fallback while Disco re-verifies direct UDP
+        let _ = derp_tx.try_send((peer_pub, encrypted.to_vec()));
+        // Also optimistically send to last-known direct UDP endpoint on handshakes or expired leases for 0ms latency
+        if let Some(prev_addr) = stale_best_addr.filter(|a| state.is_allowed_underlay_endpoint(*a)) {
+            let _ = udp.send_to(encrypted, prev_addr).await;
+        }
+    } else {
+        // DERP relay is offline/unreachable: NEVER drop packets into disconnected `derp_tx`!
+        // Dispatch directly over UDP to last-known `best_addr` or known candidate endpoints immediately.
+        if let Some(prev_addr) = stale_best_addr.filter(|a| state.is_allowed_underlay_endpoint(*a)) {
+            let _ = udp.send_to(encrypted, prev_addr).await;
+        } else {
+            for ep in all_known_eps
+                .iter()
+                .filter(|a| state.is_allowed_underlay_endpoint(**a))
+                .take(3)
+            {
+                let _ = udp.send_to(encrypted, *ep).await;
+            }
+        }
+    }
 
-    // Concurrently trigger Disco UDP hole-punching + CallMeMaybe over DERP to upgrade to Direct P2P!
+    // Concurrently trigger Disco UDP hole-punching (+ CallMeMaybe over DERP if DERP is online)
     if let Some((maybe_disco_pub, candidate_eps)) = probe_plan {
         if let Some(peer_dk) = maybe_disco_pub {
             for ep in &candidate_eps {
@@ -1181,7 +1215,7 @@ async fn dispatch_encrypted_to_peer(
                     send_disco_ping_udp(state, peer_pub, peer_dk, *ep, udp, now).await;
                 }
             }
-            if !state.discovered_endpoints.is_empty() {
+            if derp_connected && !state.discovered_endpoints.is_empty() {
                 let cmm = DiscoMessage::CallMeMaybe {
                     my_number: state.discovered_endpoints.clone(),
                 };
@@ -1194,8 +1228,7 @@ async fn dispatch_encrypted_to_peer(
                     let _ = derp_tx.try_send((peer_pub, sealed));
                 }
             }
-        } else if encrypted.first() == Some(&1) {
-            // Even before peer's DiscoKey arrives, optimistically send WG Handshake Initiation to its first valid UDP endpoint
+        } else if derp_connected && encrypted.first() == Some(&1) {
             if let Some(first_ep) = candidate_eps
                 .iter()
                 .find(|ep| state.is_allowed_underlay_endpoint(**ep))
@@ -1515,6 +1548,12 @@ async fn handle_inbound_wg_udp(
                 state.addr_to_pub.insert(src_addr, pk);
                 plain_deliver = Some(plain_ip.to_vec());
             }
+            TunnResult::Done if msg_type == 4 => {
+                // Authenticated WireGuard empty keepalive packet: refresh direct UDP lease
+                peer.merge_endpoint(src_addr);
+                peer.best_addr = Some((src_addr, now));
+                state.addr_to_pub.insert(src_addr, pk);
+            }
             _ => {}
         }
     }
@@ -1584,7 +1623,7 @@ async fn handle_inbound_wg_derp(
             .get(&src_peer_pub)
             .and_then(|p| p.has_active_direct_path(now))
             .is_some();
-        dispatch_encrypted_to_peer(state, src_peer_pub, &reply_pkt, udp, derp_tx, now).await;
+        dispatch_encrypted_to_peer(state, src_peer_pub, &reply_pkt, udp, derp_tx, true, now).await;
         if had_direct {
             let _ = derp_tx.try_send((src_peer_pub, reply_pkt));
         }

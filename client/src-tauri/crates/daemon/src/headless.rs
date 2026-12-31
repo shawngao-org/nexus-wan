@@ -580,7 +580,20 @@ impl HeadlessController {
 
             let mut changed = false;
             if !sync_res.up_to_date {
-                if let Some(new_cfg) = sync_res.config {
+                if let Some(mut new_cfg) = sync_res.config {
+                    if !p.config.mesh_peers.is_empty() {
+                        for mp in &mut new_cfg.mesh_peers {
+                            if mp.endpoints.is_empty() {
+                                if let Some(prev) = p.config.mesh_peers.iter().find(|old| {
+                                    old.peer_id == mp.peer_id && old.public_key == mp.public_key
+                                }) {
+                                    if !prev.endpoints.is_empty() {
+                                        mp.endpoints = prev.endpoints.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
                     changed = new_cfg.config_version != p.config.config_version
                         || new_cfg.topology_hash != p.config.topology_hash
                         || new_cfg.routed_subnets != p.config.routed_subnets

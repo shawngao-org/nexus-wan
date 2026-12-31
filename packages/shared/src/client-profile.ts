@@ -77,6 +77,33 @@ export function toPublicTunnelSpec(cfg: ClientTunnelConfig): PublicTunnelSpec {
   };
 }
 
+/**
+ * Preserves previously cached P2P UDP endpoints for identical peers (`peer_id` + `public_key`)
+ * when an older control plane temporarily returns `endpoints: []` upon enabling a same-subnet route.
+ */
+export function mergePreservedMeshPeerEndpoints(
+  nextConfig: ClientTunnelConfig,
+  prevConfig: ClientTunnelConfig,
+): ClientTunnelConfig {
+  if (
+    nextConfig === prevConfig ||
+    !nextConfig.mesh_peers?.length ||
+    !prevConfig.mesh_peers?.length
+  ) {
+    return nextConfig;
+  }
+  return {
+    ...nextConfig,
+    mesh_peers: nextConfig.mesh_peers.map((mp) => {
+      if (mp.endpoints && mp.endpoints.length > 0) return mp;
+      const prev = prevConfig.mesh_peers?.find(
+        (old) => old.peer_id === mp.peer_id && old.public_key === mp.public_key,
+      );
+      return prev?.endpoints?.length ? { ...mp, endpoints: prev.endpoints } : mp;
+    }),
+  };
+}
+
 export function generateProfileId(): string {
   const rand = Math.random().toString(36).slice(2, 10);
   return `prf_${Date.now().toString(36)}_${rand}`;

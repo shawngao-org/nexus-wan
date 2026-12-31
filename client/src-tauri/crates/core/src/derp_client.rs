@@ -46,6 +46,193 @@ pub type SocketProtector = Arc<dyn Fn(RawFd) -> Result<(), String> + Send + Sync
 #[cfg(not(unix))]
 pub type SocketProtector = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
+/// Creates an OS-native physical outbound interface binder (`IP_BOUND_IF` on macOS,
+/// `SO_BINDTODEVICE` on Linux) for outer WireGuard / Disco UDP and DERP TCP sockets.
+///
+/// Binding outer underlay sockets directly to the physical default-route NIC (e.g. `en0` or `eth0`)
+/// guarantees two critical properties simultaneously:
+/// 1. Outer P2P UDP packets targeting a Subnet Router's physical LAN IP (e.g. `192.168.100.107` when
+///    `192.168.100.0/24 -> utun5/nxw0` is active) exit via the physical NIC instead of looping into TUN.
+/// 2. Outer DERP TCP & STUN UDP packets bypass third-party Fake-IP TUN proxies (e.g. Clash/Surge `utun4`).
+#[cfg(target_os = "macos")]
+pub fn create_physical_socket_protector() -> Option<SocketProtector> {
+    use std::sync::Mutex as StdMutex;
+    use std::time::Instant;
+
+    let initial_idx = detect_macos_physical_default_ifindex()?;
+    info!(
+        ifindex = initial_idx,
+        "Initialized macOS IP_BOUND_IF physical interface protector for underlay UDP/DERP sockets"
+    );
+    let cache = Arc::new(StdMutex::new((Instant::now(), initial_idx)));
+
+    Some(Arc::new(move |fd: RawFd| -> Result<(), String> {
+        let mut ifindex = initial_idx;
+        if let Ok(mut guard) = cache.lock() {
+            if guard.0.elapsed() >= Duration::from_secs(3) {
+                if let Some(fresh) = detect_macos_physical_default_ifindex() {
+                    *guard = (Instant::now(), fresh);
+                    ifindex = fresh;
+                } else {
+                    guard.0 = Instant::now();
+                    ifindex = guard.1;
+                }
+            } else {
+                ifindex = guard.1;
+            }
+        }
+        bind_macos_fd_to_ifindex(fd, ifindex)
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_physical_default_ifindex() -> Option<u32> {
+    let out = std::process::Command::new("/usr/sbin/netstat")
+        .args(["-rn", "-f", "inet"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 4 && (cols[0] == "default" || cols[0] == "0.0.0.0") {
+            let ifname = cols[3];
+            if !crate::disco_stun::is_virtual_or_bridge_ifname(ifname) {
+                if let Ok(c_name) = std::ffi::CString::new(ifname) {
+                    let idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+                    if idx > 0 {
+                        return Some(idx);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn bind_macos_fd_to_ifindex(fd: RawFd, ifindex: u32) -> Result<(), String> {
+    const MACOS_IP_BOUND_IF: libc::c_int = 25;
+    const MACOS_IPV6_BOUND_IF: libc::c_int = 125;
+
+    unsafe {
+        let mut storage: libc::sockaddr_storage = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        let family = if libc::getsockname(
+            fd,
+            &mut storage as *mut _ as *mut libc::sockaddr,
+            &mut len,
+        ) == 0
+        {
+            storage.ss_family as libc::c_int
+        } else {
+            libc::AF_INET
+        };
+
+        let (level, opt) = if family == libc::AF_INET6 {
+            (libc::IPPROTO_IPV6, MACOS_IPV6_BOUND_IF)
+        } else {
+            (libc::IPPROTO_IP, MACOS_IP_BOUND_IF)
+        };
+
+        let rc = libc::setsockopt(
+            fd,
+            level,
+            opt,
+            &ifindex as *const u32 as *const libc::c_void,
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        );
+        if rc != 0 {
+            return Err(format!(
+                "setsockopt(IP_BOUND_IF={ifindex}) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn create_physical_socket_protector() -> Option<SocketProtector> {
+    use std::sync::Mutex as StdMutex;
+    use std::time::Instant;
+
+    let initial_ifname = detect_linux_physical_default_ifname()?;
+    info!(
+        iface = %initial_ifname,
+        "Initialized Linux SO_BINDTODEVICE physical interface protector for underlay UDP/DERP sockets"
+    );
+    let cache = Arc::new(StdMutex::new((Instant::now(), initial_ifname.clone())));
+
+    Some(Arc::new(move |fd: RawFd| -> Result<(), String> {
+        let mut ifname = initial_ifname.clone();
+        if let Ok(mut guard) = cache.lock() {
+            if guard.0.elapsed() >= Duration::from_secs(3) {
+                if let Some(fresh) = detect_linux_physical_default_ifname() {
+                    *guard = (Instant::now(), fresh.clone());
+                    ifname = fresh;
+                } else {
+                    guard.0 = Instant::now();
+                    ifname = guard.1.clone();
+                }
+            } else {
+                ifname = guard.1.clone();
+            }
+        }
+        if let Ok(c_name) = std::ffi::CString::new(ifname.as_str()) {
+            let bytes = c_name.as_bytes_with_nul();
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_BINDTODEVICE,
+                    bytes.as_ptr() as *const libc::c_void,
+                    bytes.len() as libc::socklen_t,
+                )
+            };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                debug!(iface = %ifname, error = %err, "SO_BINDTODEVICE best-effort warning");
+            }
+        }
+        Ok(())
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_physical_default_ifname() -> Option<String> {
+    let content = std::fs::read_to_string("/proc/net/route").ok()?;
+    let mut best: Option<(u32, String)> = None;
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            continue;
+        }
+        let iface = cols[0];
+        let dest = cols[1];
+        let flags = u32::from_str_radix(cols[3], 16).unwrap_or(0);
+        let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+        let mask = cols[7];
+        if dest == "00000000"
+            && mask == "00000000"
+            && (flags & 0x0001) != 0
+            && !crate::disco_stun::is_virtual_or_bridge_ifname(iface)
+        {
+            if best.as_ref().map(|(m, _)| metric < *m).unwrap_or(true) {
+                best = Some((metric, iface.to_string()));
+            }
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn create_physical_socket_protector() -> Option<SocketProtector> {
+    None
+}
+
 /// Verifies self-hosted Edge Agent DERP TLS X.509 certificates by SHA-256 DER digest pinning
 /// (`sha256-raw:<hex>`) plus full TLS 1.2 / 1.3 handshake signature verification.
 #[derive(Debug)]
@@ -187,6 +374,8 @@ pub fn spawn_derp_client(
             .await;
 
             connected_flag.store(false, Ordering::Relaxed);
+            // Drain any stale queued packets so expired frames never burst out after a reconnect
+            while outbound_rx.try_recv().is_ok() {}
 
             if *stop_rx.borrow() {
                 break;
@@ -283,13 +472,17 @@ async fn connect_protected_tcp(
     sock.set_nonblocking(true)
         .map_err(|e| format!("设置 DERP TCP 非阻塞失败: {e}"))?;
 
-    #[cfg(unix)]
-    if let Some(protect_fn) = protector {
-        protect_fn(sock.as_raw_fd())?;
-    }
-    #[cfg(not(unix))]
-    if let Some(protect_fn) = protector {
-        protect_fn()?;
+    let skip_physical_bind = cfg!(any(target_os = "macos", target_os = "linux"))
+        && crate::disco_stun::is_local_host_ip(target.ip());
+    if !skip_physical_bind {
+        #[cfg(unix)]
+        if let Some(protect_fn) = protector {
+            protect_fn(sock.as_raw_fd())?;
+        }
+        #[cfg(not(unix))]
+        if let Some(protect_fn) = protector {
+            protect_fn()?;
+        }
     }
 
     match sock.connect(&target.into()) {
@@ -441,6 +634,9 @@ async fn run_single_derp_session(
 
     // 5. Mark this region as our preferred Home DERP (FrameNotePreferred 0x07)
     write_derp_frame(&mut write_half, FRAME_NOTE_PREFERRED, &[0x01]).await?;
+
+    // Discard any stale frames queued before the DERP handshake completed
+    while outbound_rx.try_recv().is_ok() {}
 
     connected_flag.store(true, Ordering::Relaxed);
     info!(

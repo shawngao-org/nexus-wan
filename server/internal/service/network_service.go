@@ -1879,11 +1879,12 @@ func extractPeerEndpointStrings(meta map[string]any) []string {
 	return out
 }
 
-// collectOverlayExcludedPrefixes gathers all IPv4 prefixes routed inside the virtual overlay
-// (the overlay CIDR itself, enabled non-default subnet routes like 192.168.101.0/24, CGNAT 100.64/10,
-// link-local 169.254/16, Fake-IP 198.18/15, and loopback 127/8) so P2P Disco endpoints falling inside
-// tunnel-routed subnets can never trigger recursive tunnel-in-tunnel routing loops on peers.
-func collectOverlayExcludedPrefixes(netModel *model.Network, routes []model.Route) []netip.Prefix {
+// collectOverlayExcludedPrefixes gathers virtual/non-routable IPv4 prefixes (the overlay CIDR itself,
+// CGNAT 100.64/10, link-local 169.254/16, Fake-IP 198.18/15, and loopback 127/8) that must never be
+// advertised as outer P2P Disco endpoints. Physical LAN subnet routes (e.g. 192.168.100.0/24) are
+// intentionally NOT excluded here so single-NIC Subnet Routers remain directly reachable over P2P UDP
+// (clients protect outer UDP sockets via IP_BOUND_IF / SO_BINDTODEVICE / VpnService.protect + loop guard).
+func collectOverlayExcludedPrefixes(netModel *model.Network, _ []model.Route) []netip.Prefix {
 	pfxs := []netip.Prefix{
 		netip.MustParsePrefix("100.64.0.0/10"),
 		netip.MustParsePrefix("169.254.0.0/16"),
@@ -1893,14 +1894,6 @@ func collectOverlayExcludedPrefixes(netModel *model.Network, routes []model.Rout
 	if netModel != nil {
 		if overlayPfx, err := netip.ParsePrefix(strings.TrimSpace(netModel.CIDRv4)); err == nil && overlayPfx.Bits() > 0 {
 			pfxs = append(pfxs, overlayPfx.Masked())
-		}
-	}
-	for _, rt := range routes {
-		if !rt.Enabled {
-			continue
-		}
-		if pfx, err := netip.ParsePrefix(strings.TrimSpace(rt.DestinationCIDR)); err == nil && pfx.Addr().Is4() && pfx.Bits() > 0 {
-			pfxs = append(pfxs, pfx.Masked())
 		}
 	}
 	return pfxs

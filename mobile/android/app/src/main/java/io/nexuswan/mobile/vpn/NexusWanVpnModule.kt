@@ -312,6 +312,9 @@ class NexusWanVpnModule(private val reactCtx: ReactApplicationContext) :
                 } else {
                     putNull("assigned_ip")
                 }
+                if (json.has("driver_type") && !json.isNull("driver_type")) {
+                    putString("driver_type", json.optString("driver_type"))
+                }
                 putDouble("uptime_sec", json.optLong("uptime_sec", 0L).toDouble())
                 putDouble("rx_bytes", json.optLong("rx_bytes", 0L).toDouble())
                 putDouble("tx_bytes", json.optLong("tx_bytes", 0L).toDouble())
@@ -328,6 +331,22 @@ class NexusWanVpnModule(private val reactCtx: ReactApplicationContext) :
                     putNull("handshake_rtt_ms")
                 }
                 putDouble("packet_loss_pct", json.optDouble("packet_loss_pct", 0.0))
+                if (json.has("disco_public_key") && !json.isNull("disco_public_key")) {
+                    putString("disco_public_key", json.optString("disco_public_key"))
+                } else {
+                    putNull("disco_public_key")
+                }
+                val epArr = Arguments.createArray()
+                val rawEps = json.optJSONArray("discovered_endpoints")
+                if (rawEps != null) {
+                    for (i in 0 until rawEps.length()) {
+                        val ep = rawEps.optString(i)
+                        if (ep.isNotBlank()) epArr.pushString(ep)
+                    }
+                }
+                putArray("discovered_endpoints", epArr)
+                putBoolean("derp_connected", json.optBoolean("derp_connected", false))
+                putInt("p2p_direct_peers", json.optInt("p2p_direct_peers", 0))
             }
             promise.resolve(map)
         } catch (e: Throwable) {
@@ -347,34 +366,44 @@ class NexusWanVpnModule(private val reactCtx: ReactApplicationContext) :
             var reachable = false
             var latencyMs: Double? = null
 
-            // 1) Try native `/system/bin/ping` for exact ICMP echo RTT across the active VPN tun interface
-            try {
-                val startNs = System.nanoTime()
-                val proc = ProcessBuilder("/system/bin/ping", "-c", "1", "-W", "1", cleanIp)
-                    .redirectErrorStream(true)
-                    .start()
-                val exited = proc.waitFor(1500, TimeUnit.MILLISECONDS)
-                if (exited && proc.exitValue() == 0) {
-                    val output = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
-                    reachable = true
-                    val matcher = PING_TIME_REGEX.matcher(output)
-                    latencyMs = if (matcher.find()) {
-                        matcher.group(1)?.toDoubleOrNull()
-                    } else {
-                        ((System.nanoTime() - startNs) / 1_000_000.0)
+            // 1) Up to 3 fast adaptive ICMP echo probes across the active VPN tun interface.
+            // Returns immediately on first success while surviving cold WG handshakes or single L2 drops.
+            for (attempt in 0 until 3) {
+                try {
+                    val startNs = System.nanoTime()
+                    val proc = ProcessBuilder("/system/bin/ping", "-c", "1", "-W", "1", cleanIp)
+                        .redirectErrorStream(true)
+                        .start()
+                    val exited = proc.waitFor(1200, TimeUnit.MILLISECONDS)
+                    if (exited && proc.exitValue() == 0) {
+                        val output = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
+                        reachable = true
+                        val matcher = PING_TIME_REGEX.matcher(output)
+                        latencyMs = if (matcher.find()) {
+                            matcher.group(1)?.toDoubleOrNull()
+                        } else {
+                            ((System.nanoTime() - startNs) / 1_000_000.0)
+                        }
+                        break
+                    } else if (!exited) {
+                        proc.destroyForcibly()
                     }
-                } else if (!exited) {
-                    proc.destroyForcibly()
+                } catch (_: Throwable) {
+                    break
                 }
-            } catch (_: Throwable) {
-                // Fall back to InetAddress.isReachable below
+                if (attempt < 2) {
+                    try {
+                        Thread.sleep(75)
+                    } catch (_: Throwable) {
+                    }
+                }
             }
 
             // 2) Fallback to Java ICMP/TCP-7 reachability probe if `/system/bin/ping` is restricted by OEM SELinux
             if (!reachable) {
                 try {
                     val startNs = System.nanoTime()
-                    if (InetAddress.getByName(cleanIp).isReachable(1200)) {
+                    if (InetAddress.getByName(cleanIp).isReachable(1000)) {
                         reachable = true
                         latencyMs = (System.nanoTime() - startNs) / 1_000_000.0
                     }

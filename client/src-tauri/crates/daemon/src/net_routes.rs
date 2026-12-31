@@ -363,6 +363,20 @@ async fn run_cmd(program: &str, args: &[&str]) -> ClientResult<String> {
 async fn detect_default_gateway() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
+        // Prefer parsing `netstat -rn -f inet` for the physical non-utun default route so
+        // third-party Fake-IP TUN proxies (Clash / Surge `utun*`) never mask the real gateway!
+        if let Ok(table) = run_cmd("/usr/sbin/netstat", &["-rn", "-f", "inet"]).await {
+            for line in table.lines() {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 4
+                    && (cols[0] == "default" || cols[0] == "0.0.0.0")
+                    && !nexuswan_core::disco_stun::is_virtual_or_bridge_ifname(cols[3])
+                    && cols[1].parse::<Ipv4Addr>().is_ok()
+                {
+                    return Some(cols[1].to_string());
+                }
+            }
+        }
         let out = run_cmd("/sbin/route", &["-n", "get", "default"]).await.ok()?;
         for line in out.lines() {
             let trimmed = line.trim();

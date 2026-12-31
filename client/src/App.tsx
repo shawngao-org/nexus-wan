@@ -11,7 +11,11 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { formatBytes, formatDriverBadge } from '@nexuswan/shared';
+import {
+  formatBytes,
+  formatDriverBadge,
+  mergePreservedMeshPeerEndpoints,
+} from '@nexuswan/shared';
 import {
   Badge,
   Button,
@@ -222,7 +226,8 @@ export function App() {
             : undefined,
         );
 
-        const nextConfig = !res.up_to_date && res.config ? res.config : target.config;
+        const rawNextConfig = !res.up_to_date && res.config ? res.config : target.config;
+        const nextConfig = mergePreservedMeshPeerEndpoints(rawNextConfig, target.config);
         const versionChanged = nextConfig.config_version !== target.config.config_version;
         const topologyChanged =
           (nextConfig.topology_hash || '') !== (target.config.topology_hash || '');
