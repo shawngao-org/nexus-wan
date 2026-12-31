@@ -62,6 +62,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "tauri build failed" }
     Pop-Location
 
+    $JsBundle = Get-ChildItem -Path (Join-Path $RootDir "client\dist\assets") -Filter "index-*.js" | Select-Object -First 1
+    if (-not $JsBundle) { throw "Compiled frontend bundle not found under client\dist\assets" }
+    $ClientExeBytes = [System.IO.File]::ReadAllBytes((Join-Path $ReleaseBinDir "nexuswan-client.exe"))
+    $ClientExeAscii = [System.Text.Encoding]::ASCII.GetString($ClientExeBytes)
+    if (-not $ClientExeAscii.Contains($JsBundle.Name)) {
+        throw "Embedded frontend bundle ($($JsBundle.Name)) not found in nexuswan-client.exe!"
+    }
+
     $BundleRoot = Join-Path $ReleaseBinDir "bundle"
     $NsisExe = Get-ChildItem -Path (Join-Path $BundleRoot "nsis") -Filter "*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
     $MsiPkg = Get-ChildItem -Path (Join-Path $BundleRoot "msi") -Filter "*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1

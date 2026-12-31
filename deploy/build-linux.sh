@@ -41,9 +41,15 @@ pnpm run build:client
 
 echo "==> [2/3] Compiling Linux binaries (${RUST_TARGET})..."
 cd "${ROOT_DIR}/client/src-tauri"
-cargo build --release --target "${RUST_TARGET}" -p nexuswan-client -p nexuswan-daemon -p nexuswan-cli
+cargo build --release --target "${RUST_TARGET}" -p nexuswan-client --features custom-protocol
+cargo build --release --target "${RUST_TARGET}" -p nexuswan-daemon -p nexuswan-cli
 
 BIN_DIR="${ROOT_DIR}/client/src-tauri/target/${RUST_TARGET}/release"
+JS_BUNDLE_NAME="$(basename "${ROOT_DIR}"/client/dist/assets/index-*.js)"
+if ! grep -a -F -q "${JS_BUNDLE_NAME}" "${BIN_DIR}/nexuswan-client"; then
+  echo "ERROR: Embedded frontend bundle (${JS_BUNDLE_NAME}) not found in nexuswan-client binary!" >&2
+  exit 1
+fi
 strip "${BIN_DIR}/nexuswan-client" "${BIN_DIR}/nexuswan-daemon" "${BIN_DIR}/nexuswan"
 
 echo "==> [3/3] Packaging Debian/Ubuntu .deb installers & tarballs (${ARCH})..."

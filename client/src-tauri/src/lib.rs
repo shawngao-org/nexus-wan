@@ -9,6 +9,12 @@ use tauri::WindowEvent;
 use crate::vault_store::KeyVaultStore;
 
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        // Prevents WebKit2GTK 4.1 blank/white window rendering on Wayland, NVIDIA, and VM GPUs
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

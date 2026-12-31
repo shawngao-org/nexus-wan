@@ -97,7 +97,39 @@ The **Client Downloads** page in the web panel aggregates installers and setup g
 ### Desktop & Mobile
 - **Windows (x64)**: Run the installer or extract the portable archive, then paste an enrollment URI or sign in with your panel account.
 - **macOS (Apple Silicon / Intel)**: Available as `.dmg` and `.pkg` packages. On first connection, the app prompts to install a local background daemon so subsequent connections require no password prompts.
+  > **Note on Unsigned macOS Gatekeeper Prompts**: Because release binaries are not currently signed/notarized with a paid Apple Developer certificate, macOS Gatekeeper will block the app or background binaries on first launch. Open **System Settings → Privacy & Security**, scroll down to the Security section, and click **Open Anyway / Allow** (since both the main client and `nexuswan-daemon` are separate executables, you may need to approve them **multiple times**). Alternatively, enable **Anywhere** via `sudo spctl --master-disable` (`sudo spctl --global-disable` on macOS 15+) or strip the quarantine attribute directly with `sudo xattr -rd com.apple.quarantine /Applications/NexusWAN.app`.
 - **Android (arm64-v8a)**: Scan the QR code on the panel's **Client Downloads** page to download and install the `.apk`.
+
+### macOS CLI Client (`tar.gz` Archive)
+
+If you prefer running NexusWAN purely from the macOS terminal, download the CLI tarball matching your CPU architecture (`arm64` for Apple Silicon, `x86_64` for Intel) and install it as follows:
+
+```bash
+# 1. Extract the CLI archive (adjust version and architecture to match your downloaded file)
+tar zxf nexuswan-cli-0.1.1-macos-arm64.tar.gz
+
+# (Optional, recommended) Clear macOS Gatekeeper quarantine attributes upfront to avoid repeated prompts
+xattr -c ./nexuswan ./nexuswan-daemon
+
+# 2. Install the CLI and daemon binaries into /usr/local/bin
+sudo mkdir -p /usr/local/bin
+sudo install -m 755 ./nexuswan /usr/local/bin/nexuswan
+sudo install -m 755 ./nexuswan-daemon /usr/local/bin/nexuswan-daemon
+
+# 3. Register and start the background launchd system service
+sudo nexuswan service install
+
+# 4. Join a virtual network using an enrollment URI (no sudo needed once the daemon service is running)
+nexuswan join "nexuswan://enroll?server=..."
+
+# Common status and tunnel control commands
+nexuswan status
+nexuswan peers --ping
+nexuswan down
+nexuswan up
+```
+
+> **macOS Gatekeeper Approval Reminder**: Without an Apple Developer signature, if you skip `xattr -c` above, macOS will intercept both `nexuswan` and `nexuswan-daemon` separately on first execution. Go to **System Settings → Privacy & Security** and click **Open Anyway / Allow** for each binary (multiple approvals required), or switch allowed sources to **Anywhere**, then re-run the command.
 
 ### Linux CLI Client (Headless Servers)
 
@@ -152,6 +184,50 @@ docker exec nexuswan-client nexuswan status
 - **Passkeys & Two-Factor Authentication**: Bind TOTP authenticator apps (with one-time recovery codes) and WebAuthn Passkeys under **Account Settings**. Note: **TOTP 2FA** works over plain IP addresses, whereas **Passkeys** require an HTTPS domain (or `localhost`) per browser WebAuthn specifications.
 - **Multi-User Sharing & Quotas**: Create users and groups under **Users & Access** with path-based RBAC permissions, per-user device limits, periodic traffic quotas, default bandwidth caps, and expiration times. You can also generate redemption codes under **Redeem Codes** for self-service top-ups or renewals.
 - **API & Automation**: The panel includes an integrated **API Docs** page with multi-language code snippets and an interactive playground. Create a token under **Account Settings → API Tokens** to automate network management or integrate with external systems.
+
+---
+
+## Reverse Proxy Setup & Troubleshooting
+
+### Why does the top-left indicator stay on "Connecting" while the panel works normally?
+
+- **How the indicator works**: The status dot in the top-left corner tracks the **Server-Sent Events (SSE) live stream** (`GET /api/v1/events/stream`) and switches to **Connected** only after the browser receives the initial `event: stream.ready` frame. All CRUD actions in the panel use standard HTTP requests with periodic polling fallbacks, so everything continues to function even if SSE is blocked—only sub-second live bitrate and online/offline pushes fall back to polling.
+- **Cause 1: Response buffering on an outer reverse proxy (most common)**
+  While the Nginx instance inside `nexuswan-panel` disables buffering for SSE out of the box, placing an external Nginx / Caddy / Cloudflare reverse proxy in front of the container with default `proxy_buffering on` (4KB–8KB buffer) will hold back the ~100-byte `stream.ready` frame instead of flushing it to the browser immediately. Disable proxy buffering for the SSE endpoint (and pass WebSocket upgrades for edge agents) in your outer Nginx config:
+
+  ```nginx
+  # 1. Panel realtime SSE stream: disable buffering & gzip so stream.ready flushes immediately
+  location /api/v1/events/stream {
+      proxy_pass http://127.0.0.1:8090;
+      proxy_http_version 1.1;
+      proxy_set_header Connection "";
+      proxy_set_header Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $scheme;
+      proxy_buffering off;
+      proxy_cache off;
+      gzip off;
+      chunked_transfer_encoding off;
+      proxy_read_timeout 3600s;
+  }
+
+  # 2. Edge Agent WebSocket control channel (if agents also connect via this domain)
+  location /api/v1/agent/stream {
+      proxy_pass http://127.0.0.1:8090;
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection "upgrade";
+      proxy_set_header Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_read_timeout 3600s;
+      proxy_send_timeout 3600s;
+  }
+  ```
+
+- **Cause 2: Expired short-lived Access Token after long idle periods**
+  Standard API calls automatically refresh expired access tokens via the refresh token on `401`, whereas browser `EventSource` reconnects reuse the currently stored `access_token`. After a long idle tab session without API activity, reloading the page or clicking any **Refresh** button in the UI will renew the token and restore the **Connected** status.
 
 ---
 

@@ -96,8 +96,40 @@ docker compose up -d
 
 ### 桌面端与移动端
 - **Windows（x64）**：运行安装包或解压便携版，粘贴接入链接或用面板账号登录选网即可连接。
-- **macOS（Apple Silicon / Intel）**：提供 `.dmg` 与 `.pkg` 安装包，首次连接会按提示注册本地后台守护服务，之后无需每次输密码。
+- **macOS（Apple Silicon / Intel）**：提供 `.dmg` 与 `.pkg` 图形安装包，首次连接会按提示注册本地后台守护服务，之后无需每次输密码。
+  > **关于 macOS 未签名安全拦截的说明**：由于目前未附带 Apple 付费开发者证书公证签名，首次安装或打开客户端（以及后台守护进程）时，macOS 会提示「无法验证开发者 / 未打开」。请打开 **「系统设置 → 隐私与安全性」**，滑到底部安全性区域点击 **「仍要打开」/「允许运行」**（因包含主程序与守护进程等多个可执行组件，首次安装启动过程中可能需要**多次**前往系统设置点击允许）；你也可以在终端执行 `sudo spctl --master-disable`（macOS 15+ 为 `sudo spctl --global-disable`）将允许来源切换为 **「任何来源」**，或执行 `sudo xattr -rd com.apple.quarantine /Applications/NexusWAN.app` 直接移除隔离标记。
 - **Android（arm64-v8a）**：可在面板「客户端下载」页直接手机扫码下载 `.apk` 安装。
+
+### macOS 命令行客户端（CLI `tar.gz` 归档包）
+
+如果你在 macOS 上更习惯纯终端操作，可下载对应芯片架构的 CLI 归档包（Apple Silicon 为 `arm64`，Intel 为 `x86_64`）并按以下步骤安装：
+
+```bash
+# 1. 解压下载的 CLI 归档包（文件名版本号与架构按实际下载文件调整）
+tar zxf nexuswan-cli-0.1.1-macos-arm64.tar.gz
+
+# （可选推荐）提前清除 macOS Gatekeeper 隔离属性，避免后续多次弹窗拦截
+xattr -c ./nexuswan ./nexuswan-daemon
+
+# 2. 将 CLI 与后台守护进程安装到 /usr/local/bin
+sudo mkdir -p /usr/local/bin
+sudo install -m 755 ./nexuswan /usr/local/bin/nexuswan
+sudo install -m 755 ./nexuswan-daemon /usr/local/bin/nexuswan-daemon
+
+# 3. 注册并启动 macOS 系统后台守护服务（launchd）
+sudo nexuswan service install
+
+# 4. 使用面板生成的一次性接入链接加入专网（后台服务就绪后，日常命令无需加 sudo）
+nexuswan join "nexuswan://enroll?server=..."
+
+# 查看隧道状态、同网节点延迟或开关连接
+nexuswan status
+nexuswan peers --ping
+nexuswan down
+nexuswan up
+```
+
+> **macOS 安全放行提示**：由于二进制文件没有 Apple 开发者签名证书，若未提前执行 `xattr -c`，在首次执行 `nexuswan` 和 `sudo nexuswan service install` 启动 `nexuswan-daemon` 时会分别被系统拦截。此时请前往 **「系统设置 → 隐私与安全性」** 底部，依次对 `nexuswan` 与 `nexuswan-daemon` **多次点击「仍要打开 / 允许运行」**（或在系统中切换为允许 **「任何来源」**），放行后再重新运行对应命令即可。
 
 ### Linux 命令行客户端（无桌面服务器）
 
@@ -152,6 +184,50 @@ docker exec nexuswan-client nexuswan status
 - **通行密钥（Passkey）与两步验证**：在「个人设置」中可绑定手机验证器（TOTP + 一次性恢复码）和通行密钥。注意：**两步验证**在纯 IP 访问面板时就能正常使用；**通行密钥**受浏览器 WebAuthn 标准限制不支持纯 IP 地址，需要给面板套上 HTTPS 域名（或本地 `localhost` 访问）后才能绑定和免密登录。
 - **多用户合租与配额控制**：在「用户与权限」可以创建用户和用户组，按资源路径分配权限，限制每个人的最大设备数、周期流量上限、默认上下行速率与到期时间；也可以在「兑换码」批量生成兑换码分发给朋友自助核销续期。
 - **接口与脚本调用**：面板左侧内置了完整的 **「API 文档」**（含多语言调用代码生成和在线调试台），在「个人设置 → API 令牌」创建一个令牌就能用脚本自动化管理网络或对接外部系统。
+
+---
+
+## 反向代理配置与常见问题
+
+### 面板左上角一直显示「连接中」，但各项功能都能正常使用？
+
+- **状态判断条件**：面板左上角的指示灯检测的是浏览器与控制端之间的 **SSE（Server-Sent Events）实时推送长连接**（`GET /api/v1/events/stream`）是否收到了服务端发出的首帧 `event: stream.ready`。面板内所有的增删改查走的是普通 HTTP 短请求且自带定时轮询兜底，因此即便一直显示「连接中」也不影响任何业务功能，只是页面上的实时上下行速率和秒级上下线状态会退化为轮询刷新。
+- **原因一：外层反向代理开启了响应缓冲（最常见）**
+  `nexuswan-panel` 容器内置的 Nginx 已经针对 SSE 关闭了缓冲，但如果你在宿主机外层又套了一层 Nginx / 宝塔 / 1Panel / Cloudflare 等反向代理来配置 HTTPS 域名，外层默认的 `proxy_buffering on`（通常为 4KB～8KB 缓冲区）会把服务端刚连上时发出的百余字节 `stream.ready` 首帧攒在缓冲区里不吐给浏览器，导致前端一直收不到就绪事件。请在外层 Nginx 站点配置中为 SSE 与边缘节点 WebSocket 单独关闭缓冲并开启长连接透传：
+
+  ```nginx
+  # 1. 面板 SSE 实时状态流：必须关闭代理缓冲与 Gzip，否则左上角会一直停留在「连接中」
+  location /api/v1/events/stream {
+      proxy_pass http://127.0.0.1:8090;
+      proxy_http_version 1.1;
+      proxy_set_header Connection "";
+      proxy_set_header Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $scheme;
+      proxy_buffering off;
+      proxy_cache off;
+      gzip off;
+      chunked_transfer_encoding off;
+      proxy_read_timeout 3600s;
+  }
+
+  # 2. 边缘网关 Agent WebSocket 控制通道（若边缘节点也通过该反代域名回连）
+  location /api/v1/agent/stream {
+      proxy_pass http://127.0.0.1:8090;
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection "upgrade";
+      proxy_set_header Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_read_timeout 3600s;
+      proxy_send_timeout 3600s;
+  }
+  ```
+
+- **原因二：网页长时间静置导致短期 Access Token 过期**
+  普通 API 请求在遇到 `401` 时会自动使用 Refresh Token 续期，而浏览器原生 `EventSource` 重连时直接读取本地当前 `access_token`。如果页面长时间后台静置且未触发过普通请求续期，SSE 重连可能因旧凭证过期停留在「连接中」，此时刷新页面或点击页面内任意「刷新」按钮即可恢复「已连接」。
 
 ---
 

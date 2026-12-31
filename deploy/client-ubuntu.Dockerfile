@@ -78,7 +78,13 @@ COPY client/src-tauri ./src-tauri
 
 WORKDIR /build/client/src-tauri
 RUN env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
-      cargo build --release -p nexuswan-client -p nexuswan-daemon -p nexuswan-cli && \
+      cargo build --release -p nexuswan-client --features custom-protocol && \
+    env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
+      cargo build --release -p nexuswan-daemon -p nexuswan-cli && \
+    JS_BUNDLE_NAME="$(basename /build/client/dist/assets/index-*.js)" && \
+    if ! grep -a -F -q "${JS_BUNDLE_NAME}" target/release/nexuswan-client; then \
+      echo "ERROR: Embedded frontend bundle (${JS_BUNDLE_NAME}) not found in nexuswan-client!" >&2; exit 1; \
+    fi && \
     strip target/release/nexuswan-client target/release/nexuswan-daemon target/release/nexuswan
 
 # Package BOTH:

@@ -41,11 +41,19 @@ echo "==> [1/4] Building @nexuswan/client frontend bundle..."
 cd "${ROOT_DIR}"
 pnpm run build:client
 
-echo "==> [2/4] Compiling Rust workspace (${RUST_TARGET}, macOS >= ${MACOSX_DEPLOYMENT_TARGET})..."
+echo "==> [2/4] Compiling Rust binaries (${RUST_TARGET}, macOS >= ${MACOSX_DEPLOYMENT_TARGET})..."
 cd "${ROOT_DIR}/client/src-tauri"
-cargo build --release --workspace --target "${RUST_TARGET}"
+cargo build --release --target "${RUST_TARGET}" -p nexuswan-client --features custom-protocol
+cargo build --release --target "${RUST_TARGET}" -p nexuswan-daemon -p nexuswan-cli
 
 BIN_DIR="${ROOT_DIR}/client/src-tauri/target/${RUST_TARGET}/release"
+
+# Verify the compiled Vite JS bundle is embedded in nexuswan-client (prevents blank white screen)
+JS_BUNDLE_NAME="$(basename "${ROOT_DIR}"/client/dist/assets/index-*.js)"
+if ! grep -a -F -q "${JS_BUNDLE_NAME}" "${BIN_DIR}/nexuswan-client"; then
+  echo "ERROR: Embedded frontend bundle (${JS_BUNDLE_NAME}) not found in nexuswan-client binary!" >&2
+  exit 1
+fi
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nexuswan-macos-pkg.XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
@@ -108,6 +116,11 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key>
+    <true/>
+  </dict>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
