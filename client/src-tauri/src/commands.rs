@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use nexuswan_core::control_api::detect_host_identity;
 use nexuswan_core::error::{ClientError, CommandErrorPayload};
@@ -14,7 +14,7 @@ use nexuswan_core::net_probe::{ping_ip_once, PeerPingMeasurement};
 use crate::ipc_client::{
     install_daemon_elevated, query_daemon_status_graceful, send_daemon_request,
 };
-use crate::tray::refresh_tray_tooltip;
+use crate::tray::{refresh_tray_state, show_main_window, TrayMenuState};
 use crate::vault_store::KeyVaultStore;
 
 #[derive(Debug, Clone, Serialize)]
@@ -35,13 +35,24 @@ pub async fn client_host_info() -> Result<ClientHostInfo, CommandErrorPayload> {
 }
 
 #[tauri::command]
-pub async fn daemon_status() -> Result<DaemonStatusReport, CommandErrorPayload> {
-    Ok(query_daemon_status_graceful().await)
+pub fn window_show(app: AppHandle) {
+    show_main_window(&app);
 }
 
 #[tauri::command]
-pub async fn daemon_install() -> Result<DaemonStatusReport, CommandErrorPayload> {
-    install_daemon_elevated().await.map_err(Into::into)
+pub async fn daemon_status(app: AppHandle) -> Result<DaemonStatusReport, CommandErrorPayload> {
+    let status = query_daemon_status_graceful().await;
+    refresh_tray_state(&app, &status);
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn daemon_install(app: AppHandle) -> Result<DaemonStatusReport, CommandErrorPayload> {
+    let status = install_daemon_elevated()
+        .await
+        .map_err(CommandErrorPayload::from)?;
+    refresh_tray_state(&app, &status);
+    Ok(status)
 }
 
 #[tauri::command]
@@ -78,7 +89,7 @@ pub async fn tunnel_connect(
     let resp = send_daemon_request(DaemonRequest::Connect(daemon_spec)).await?;
     match resp {
         DaemonResponse::OkStatus(status) => {
-            refresh_tray_tooltip(&app, &status);
+            refresh_tray_state(&app, &status);
             Ok(status)
         }
         DaemonResponse::Error { message } => Err(ClientError::TunnelError(message).into()),
@@ -103,7 +114,7 @@ pub async fn tunnel_hot_reload(
     let resp = send_daemon_request(DaemonRequest::HotReload(daemon_spec)).await?;
     match resp {
         DaemonResponse::OkStatus(status) => {
-            refresh_tray_tooltip(&app, &status);
+            refresh_tray_state(&app, &status);
             Ok(status)
         }
         DaemonResponse::Error { message } => Err(ClientError::TunnelError(message).into()),
@@ -122,16 +133,29 @@ pub async fn tunnel_disconnect(app: AppHandle) -> Result<DaemonStatusReport, Com
         Err(err) => return Err(err.into()),
     }
     let status = query_daemon_status_graceful().await;
-    refresh_tray_tooltip(&app, &status);
+    refresh_tray_state(&app, &status);
     Ok(status)
 }
 
 #[tauri::command]
-pub async fn tunnel_live_metrics() -> Result<TunnelLiveMetrics, CommandErrorPayload> {
-    match send_daemon_request(DaemonRequest::Metrics).await {
-        Ok(DaemonResponse::OkMetrics(metrics)) => Ok(metrics),
-        _ => Ok(TunnelLiveMetrics::default()),
+pub async fn tunnel_live_metrics(app: AppHandle) -> Result<TunnelLiveMetrics, CommandErrorPayload> {
+    let metrics = match send_daemon_request(DaemonRequest::Metrics).await {
+        Ok(DaemonResponse::OkMetrics(m)) => m,
+        _ => TunnelLiveMetrics::default(),
+    };
+
+    if !metrics.connected {
+        let was_connected = app
+            .try_state::<TrayMenuState>()
+            .map(|s| s.was_connected())
+            .unwrap_or(false);
+        if was_connected {
+            let status = query_daemon_status_graceful().await;
+            refresh_tray_state(&app, &status);
+        }
     }
+
+    Ok(metrics)
 }
 
 #[tauri::command]

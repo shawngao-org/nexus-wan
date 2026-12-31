@@ -27,10 +27,15 @@ pub fn run() {
         KeyVaultStore::new().expect("Failed to initialize NexusWAN encrypted local key vault"),
     );
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(vault)
         .setup(|app| {
             tray::setup_system_tray(app.handle())?;
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let st = ipc_client::query_daemon_status_graceful().await;
+                tray::refresh_tray_state(&handle, &st);
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -42,6 +47,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::client_host_info,
+            commands::window_show,
             commands::daemon_status,
             commands::daemon_install,
             commands::keypair_ensure,
@@ -52,6 +58,19 @@ pub fn run() {
             commands::tunnel_live_metrics,
             commands::ping_lan_peer,
         ])
-        .run(tauri::generate_context!())
-        .expect("Error while running NexusWAN desktop client");
+        .build(tauri::generate_context!())
+        .expect("Error while building NexusWAN desktop client");
+
+    app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } = event
+        {
+            tray::show_main_window(app_handle);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app_handle, event);
+    });
 }

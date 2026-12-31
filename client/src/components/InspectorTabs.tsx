@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Check,
@@ -46,6 +46,12 @@ export function InspectorTabs({
   const [pingMap, setPingMap] = useState<Record<string, PeerPingResult | 'loading'>>({});
   const [pingingAll, setPingingAll] = useState(false);
 
+  useEffect(() => {
+    if (!isConnected) {
+      setPingMap({});
+    }
+  }, [isConnected, profile.profile_id]);
+
   const filteredPeers = useMemo(() => {
     const q = peerQuery.trim().toLowerCase();
     const list = profile.lan_peers || [];
@@ -59,8 +65,11 @@ export function InspectorTabs({
   }, [profile.lan_peers, peerQuery]);
 
   const onlinePeerCount = useMemo(
-    () => (profile.lan_peers || []).filter((p) => p.online).length,
-    [profile.lan_peers],
+    () =>
+      (profile.lan_peers || []).filter((p) =>
+        p.peer_id === profile.peer_id ? isConnected : p.online,
+      ).length,
+    [profile.lan_peers, profile.peer_id, isConnected],
   );
 
   const isExitNodeEnabled = useMemo(
@@ -172,6 +181,7 @@ export function InspectorTabs({
             <div className="max-h-44 divide-y divide-zinc-200/60 overflow-y-auto pr-1 dark:divide-zinc-800/70">
               {filteredPeers.map((peer) => {
                 const isSelf = peer.peer_id === profile.peer_id;
+                const isPeerOnline = isSelf ? isConnected : peer.online;
                 const pingState = pingMap[peer.assigned_ip_v4];
                 return (
                   <div
@@ -179,7 +189,7 @@ export function InspectorTabs({
                     className="flex items-center justify-between gap-3 py-2.5 first:pt-0.5 last:pb-0.5"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
-                      <StatusDot state={peer.online || isSelf ? 'online' : 'offline'} />
+                      <StatusDot state={isPeerOnline ? 'online' : 'offline'} />
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
                           <span className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">

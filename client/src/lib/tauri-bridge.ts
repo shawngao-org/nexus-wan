@@ -184,10 +184,24 @@ export const tauriBridge = {
     return callTauri<PeerPingResult>('ping_lan_peer', { address });
   },
 
-  async onTrayDisconnected(handler: () => void): Promise<UnlistenFn> {
+  async showMainWindow(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await callTauri<void>('window_show');
+  },
+
+  async onTrayDisconnected(handler: (disconnectedProfileId: string | null) => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) {
       return () => {};
     }
-    return listen('nexuswan://tray-disconnected', () => handler());
+    return listen<string | null>('nexuswan://tray-disconnected', (event) =>
+      handler(event.payload ?? null),
+    );
+  },
+
+  async onTrayConnectRequested(handler: () => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    return listen('nexuswan://tray-connect-requested', () => handler());
   },
 };

@@ -55,6 +55,23 @@ function createEmptyWaveform(): DualSeriesPoint[] {
   ];
 }
 
+function createEmptyMetrics(): TunnelLiveMetrics {
+  return {
+    connected: false,
+    profile_id: null,
+    interface_name: null,
+    assigned_ip: null,
+    uptime_sec: 0,
+    rx_bytes: 0,
+    tx_bytes: 0,
+    rx_bps: 0,
+    tx_bps: 0,
+    last_handshake_ago_sec: null,
+    handshake_rtt_ms: null,
+    packet_loss_pct: 0,
+  };
+}
+
 export function App() {
   const toast = useToast();
   const inTauri = isTauriRuntime();
@@ -83,20 +100,7 @@ export function App() {
     assigned_ip: null,
   });
 
-  const [metrics, setMetrics] = useState<TunnelLiveMetrics>({
-    connected: false,
-    profile_id: null,
-    interface_name: null,
-    assigned_ip: null,
-    uptime_sec: 0,
-    rx_bytes: 0,
-    tx_bytes: 0,
-    rx_bps: 0,
-    tx_bps: 0,
-    last_handshake_ago_sec: null,
-    handshake_rtt_ms: null,
-    packet_loss_pct: 0,
-  });
+  const [metrics, setMetrics] = useState<TunnelLiveMetrics>(createEmptyMetrics);
 
   const [waveform, setWaveform] = useState<DualSeriesPoint[]>(createEmptyWaveform);
   const [installingDaemon, setInstallingDaemon] = useState(false);
@@ -116,8 +120,26 @@ export function App() {
   // Persist profiles & active selection cleanly
   const profilesRef = useRef(profiles);
   profilesRef.current = profiles;
+  const activeProfileRef = useRef(activeProfile);
+  activeProfileRef.current = activeProfile;
   const daemonStatusRef = useRef(daemonStatus);
   daemonStatusRef.current = daemonStatus;
+  const togglingTunnelRef = useRef(false);
+
+  const setProfileSelfOnline = useCallback((profileId: string, online: boolean) => {
+    setProfiles((prev) =>
+      prev.map((item) =>
+        item.profile_id === profileId
+          ? {
+              ...item,
+              lan_peers: (item.lan_peers || []).map((peer) =>
+                peer.peer_id === item.peer_id ? { ...peer, online } : peer,
+              ),
+            }
+          : item,
+      ),
+    );
+  }, []);
 
   useEffect(() => {
     saveProfiles(profiles);
@@ -126,50 +148,6 @@ export function App() {
   useEffect(() => {
     saveActiveProfileId(activeProfile?.profile_id ?? null);
   }, [activeProfile?.profile_id]);
-
-  // Initial host info, daemon status probe & system tray disconnect event listener
-  useEffect(() => {
-    let mounted = true;
-    tauriBridge.getHostInfo().then((info) => {
-      if (mounted) setHostInfo(info);
-    });
-    tauriBridge.getDaemonStatus().then((st) => {
-      if (mounted) {
-        setDaemonStatus(st);
-        if (st.active_profile_id) {
-          setActiveProfileId((prev) => prev ?? st.active_profile_id);
-        }
-      }
-    });
-
-    let unlistenFn: (() => void) | undefined;
-    tauriBridge.onTrayDisconnected(() => {
-      const prevConnectedId = daemonStatusRef.current.active_profile_id;
-      if (prevConnectedId) {
-        const prof = profilesRef.current.find((p) => p.profile_id === prevConnectedId);
-        if (prof) {
-          void createScopedApiClient(prof.server_url)
-            .disconnectClientTunnel(prof.device_token)
-            .catch(() => undefined);
-        }
-      }
-      tauriBridge.getDaemonStatus().then((st) => {
-        if (mounted) {
-          daemonStatusRef.current = st;
-          setDaemonStatus(st);
-          setWaveform(createEmptyWaveform());
-          toast.info('已从系统托盘断开虚拟专网隧道');
-        }
-      });
-    }).then((fn) => {
-      unlistenFn = fn;
-    });
-
-    return () => {
-      mounted = false;
-      unlistenFn?.();
-    };
-  }, [toast]);
 
   const isCurrentProfileConnected = Boolean(
     daemonStatus.connected &&
@@ -180,7 +158,7 @@ export function App() {
   // 1-second live dataplane telemetry & throughput waveform poller while connected
   useEffect(() => {
     if (!daemonStatus.connected) {
-      setMetrics((prev) => (prev.connected ? { ...prev, connected: false, rx_bps: 0, tx_bps: 0 } : prev));
+      setMetrics(createEmptyMetrics());
       return;
     }
 
@@ -261,7 +239,9 @@ export function App() {
           const st = await tauriBridge.disconnectTunnel();
           daemonStatusRef.current = st;
           setDaemonStatus(st);
+          setMetrics(createEmptyMetrics());
           setWaveform(createEmptyWaveform());
+          setProfileSelfOnline(target.profile_id, false);
           void api.disconnectClientTunnel(target.device_token).catch(() => undefined);
           toast.error('专网连接已自动暂停', '当前账号流量耗尽或订阅已到期，请核销兑换码后恢复连接');
           return;
@@ -270,13 +250,14 @@ export function App() {
         // Seamless 0ms-disruption route/DNS hot-reload when control plane pushes a new config_version!
         if (
           versionChanged &&
-          daemonStatus.connected &&
-          daemonStatus.active_profile_id === target.profile_id
+          daemonStatusRef.current.connected &&
+          daemonStatusRef.current.active_profile_id === target.profile_id
         ) {
           const st = await tauriBridge.hotReloadTunnel(
             target.profile_id,
             toPublicTunnelSpec(nextConfig),
           );
+          daemonStatusRef.current = st;
           setDaemonStatus(st);
           toast.success(
             `隧道策略已无损热更新至 v${nextConfig.config_version}`,
@@ -294,7 +275,7 @@ export function App() {
         if (manual) setSyncingNow(false);
       }
     },
-    [daemonStatus.active_profile_id, daemonStatus.connected, toast],
+    [setProfileSelfOnline, toast],
   );
 
   // Automatic periodic hot-sync interval + instant sync when window regains focus
@@ -314,10 +295,143 @@ export function App() {
     };
   }, [activeProfile, performProfileSync]);
 
+  const notifyProfileDisconnected = useCallback(
+    (target: EnrolledProfile, resyncAfter = true) => {
+      setProfileSelfOnline(target.profile_id, false);
+      void createScopedApiClient(target.server_url)
+        .disconnectClientTunnel(target.device_token)
+        .catch(() => undefined)
+        .finally(() => {
+          if (resyncAfter && profilesRef.current.some((p) => p.profile_id === target.profile_id)) {
+            void performProfileSync(target, false, false);
+          }
+        });
+    },
+    [performProfileSync, setProfileSelfOnline],
+  );
+
+  const connectProfile = useCallback(
+    async (target: EnrolledProfile) => {
+      if (togglingTunnelRef.current) return;
+      if (target.quota_snapshot.status !== 'active') {
+        void tauriBridge.showMainWindow();
+        toast.error('当前设备处于停机受限状态', '请先核销兑换码或联系专网管理员恢复配额');
+        return;
+      }
+
+      togglingTunnelRef.current = true;
+      setTogglingTunnel(true);
+      try {
+        if (inTauri && !daemonStatusRef.current.running) {
+          const st = await tauriBridge.installDaemon();
+          daemonStatusRef.current = st;
+          setDaemonStatus(st);
+        }
+
+        setMetrics(createEmptyMetrics());
+        setWaveform(createEmptyWaveform());
+        const st = await tauriBridge.connectTunnel(
+          target.profile_id,
+          toPublicTunnelSpec(target.config),
+        );
+        daemonStatusRef.current = st;
+        setDaemonStatus(st);
+        setProfileSelfOnline(target.profile_id, st.connected);
+        toast.success(
+          `已连接「${target.config.network_name}」`,
+          `虚拟网卡 ${st.interface_name || 'utun'} · 内网 IP ${st.assigned_ip || '-'}`,
+        );
+        void performProfileSync(target, false, st.connected);
+      } catch (err) {
+        const freshStatus = await tauriBridge.getDaemonStatus();
+        daemonStatusRef.current = freshStatus;
+        setDaemonStatus(freshStatus);
+        toast.error('隧道操作失败', err instanceof Error ? err.message : '请检查守护服务与网关连通性');
+      } finally {
+        togglingTunnelRef.current = false;
+        setTogglingTunnel(false);
+      }
+    },
+    [inTauri, performProfileSync, setProfileSelfOnline, toast],
+  );
+
+  // Initial host info, daemon status probe & system tray connect/disconnect listeners
+  useEffect(() => {
+    let mounted = true;
+    tauriBridge.getHostInfo().then((info) => {
+      if (mounted) setHostInfo(info);
+    });
+    tauriBridge.getDaemonStatus().then((st) => {
+      if (mounted) {
+        daemonStatusRef.current = st;
+        setDaemonStatus(st);
+        if (st.active_profile_id) {
+          setActiveProfileId((prev) => prev ?? st.active_profile_id);
+        }
+      }
+    });
+
+    let unlistenDisconnect: (() => void) | undefined;
+    let unlistenConnect: (() => void) | undefined;
+
+    tauriBridge
+      .onTrayDisconnected((disconnectedProfileId) => {
+        const prevConnectedId =
+          disconnectedProfileId ?? daemonStatusRef.current.active_profile_id;
+        if (prevConnectedId) {
+          const prof = profilesRef.current.find((p) => p.profile_id === prevConnectedId);
+          if (prof) {
+            notifyProfileDisconnected(prof, true);
+          }
+        }
+        tauriBridge.getDaemonStatus().then((st) => {
+          if (mounted) {
+            daemonStatusRef.current = st;
+            setDaemonStatus(st);
+            setMetrics(createEmptyMetrics());
+            setWaveform(createEmptyWaveform());
+            toast.info('已从系统托盘断开虚拟专网隧道');
+          }
+        });
+      })
+      .then((fn) => {
+        if (!mounted) {
+          fn();
+          return;
+        }
+        unlistenDisconnect = fn;
+      });
+
+    tauriBridge
+      .onTrayConnectRequested(() => {
+        const target = activeProfileRef.current ?? profilesRef.current[0] ?? null;
+        if (!target) {
+          void tauriBridge.showMainWindow();
+          setOnboardingOpen(true);
+          return;
+        }
+        void connectProfile(target);
+      })
+      .then((fn) => {
+        if (!mounted) {
+          fn();
+          return;
+        }
+        unlistenConnect = fn;
+      });
+
+    return () => {
+      mounted = false;
+      unlistenDisconnect?.();
+      unlistenConnect?.();
+    };
+  }, [connectProfile, notifyProfileDisconnected, toast]);
+
   const handleInstallDaemon = async () => {
     setInstallingDaemon(true);
     try {
       const st = await tauriBridge.installDaemon();
+      daemonStatusRef.current = st;
       setDaemonStatus(st);
       toast.success('NexusWAN 特权守护服务已激活', '现在可随时免密码一键开关虚拟专网');
     } catch (err) {
@@ -333,50 +447,31 @@ export function App() {
       return;
     }
 
-    setTogglingTunnel(true);
-    try {
-      if (isCurrentProfileConnected) {
+    if (isCurrentProfileConnected) {
+      if (togglingTunnelRef.current) return;
+      togglingTunnelRef.current = true;
+      setTogglingTunnel(true);
+      try {
         const st = await tauriBridge.disconnectTunnel();
         daemonStatusRef.current = st;
         setDaemonStatus(st);
+        setMetrics(createEmptyMetrics());
         setWaveform(createEmptyWaveform());
-        void createScopedApiClient(activeProfile.server_url)
-          .disconnectClientTunnel(activeProfile.device_token)
-          .catch(() => undefined);
+        notifyProfileDisconnected(activeProfile, true);
         toast.info(`已断开专网「${activeProfile.config.network_name}」`);
-        return;
+      } catch (err) {
+        const freshStatus = await tauriBridge.getDaemonStatus();
+        daemonStatusRef.current = freshStatus;
+        setDaemonStatus(freshStatus);
+        toast.error('隧道操作失败', err instanceof Error ? err.message : '请检查守护服务与网关连通性');
+      } finally {
+        togglingTunnelRef.current = false;
+        setTogglingTunnel(false);
       }
-
-      if (activeProfile.quota_snapshot.status !== 'active') {
-        toast.error('当前设备处于停机受限状态', '请先核销兑换码或联系专网管理员恢复配额');
-        return;
-      }
-
-      if (inTauri && !daemonStatus.running) {
-        const st = await tauriBridge.installDaemon();
-        daemonStatusRef.current = st;
-        setDaemonStatus(st);
-      }
-
-      setWaveform(createEmptyWaveform());
-      const st = await tauriBridge.connectTunnel(
-        activeProfile.profile_id,
-        toPublicTunnelSpec(activeProfile.config),
-      );
-      daemonStatusRef.current = st;
-      setDaemonStatus(st);
-      toast.success(
-        `已连接「${activeProfile.config.network_name}」`,
-        `虚拟网卡 ${st.interface_name || 'utun'} · 内网 IP ${st.assigned_ip || '-'}`,
-      );
-      void performProfileSync(activeProfile, false, st.connected);
-    } catch (err) {
-      const freshStatus = await tauriBridge.getDaemonStatus();
-      setDaemonStatus(freshStatus);
-      toast.error('隧道操作失败', err instanceof Error ? err.message : '请检查守护服务与网关连通性');
-    } finally {
-      setTogglingTunnel(false);
+      return;
     }
+
+    await connectProfile(activeProfile);
   };
 
   const handleProfileSwitch = async (nextId: string) => {
@@ -397,10 +492,9 @@ export function App() {
       const st = await tauriBridge.disconnectTunnel();
       daemonStatusRef.current = st;
       setDaemonStatus(st);
+      setMetrics(createEmptyMetrics());
       setWaveform(createEmptyWaveform());
-      void createScopedApiClient(target.server_url)
-        .disconnectClientTunnel(target.device_token)
-        .catch(() => undefined);
+      notifyProfileDisconnected(target, false);
     }
     await tauriBridge.deleteKeypair(target.profile_id).catch(() => {});
 
