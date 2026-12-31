@@ -25,7 +25,7 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
-const AgentVersion = "0.1.5"
+const AgentVersion = "0.1.6"
 
 // Driver implements driver.NetworkDriver on Linux using wgctrl Netlink (with in-process wireguard-go fallback),
 // dual-strategy Linux `tc` (HTB+IFB or Ingress Policing), and atomic `nftables` transactions.
