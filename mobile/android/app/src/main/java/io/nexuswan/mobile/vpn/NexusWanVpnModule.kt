@@ -21,6 +21,7 @@ import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import io.nexuswan.mobile.BuildConfig
 import io.nexuswan.mobile.ui.SafeInsetsDp
 import io.nexuswan.mobile.ui.WindowInsetsTracker
 import java.io.BufferedReader
@@ -129,7 +130,7 @@ class NexusWanVpnModule(private val reactCtx: ReactApplicationContext) :
             val map = Arguments.createMap().apply {
                 putString("device_name", deviceName)
                 putString("device_os", "android")
-                putString("app_version", pkgInfo.versionName ?: "0.1.0")
+                putString("app_version", pkgInfo.versionName ?: BuildConfig.VERSION_NAME)
             }
             promise.resolve(map)
         } catch (e: Throwable) {
@@ -212,30 +213,34 @@ class NexusWanVpnModule(private val reactCtx: ReactApplicationContext) :
                     return@execute
                 }
 
+                val attemptId = NexusWanVpnService.prepareConnectAttempt()
                 val intent = Intent(reactCtx, NexusWanVpnService::class.java).apply {
                     action = NexusWanVpnService.ACTION_CONNECT
                     putExtra(NexusWanVpnService.EXTRA_PROFILE_ID, profileId)
                     putExtra(NexusWanVpnService.EXTRA_SPEC_JSON, specJson)
+                    putExtra(NexusWanVpnService.EXTRA_ATTEMPT_ID, attemptId)
                 }
                 ContextCompat.startForegroundService(reactCtx, intent)
 
-                // Wait up to 3.5s for foreground VpnService to establish TUN & BoringTun session
-                val deadline = System.currentTimeMillis() + 3500L
+                // Wait up to 4.5s for foreground VpnService to establish TUN & BoringTun session
+                val deadline = System.currentTimeMillis() + 4500L
                 while (System.currentTimeMillis() < deadline) {
                     val snap = NexusWanVpnService.runtimeSnapshot
-                    if (snap.connected && snap.activeProfileId == profileId) {
-                        promise.resolve(snapshotToWritableMap(snap))
-                        return@execute
-                    }
-                    if (!snap.lastError.isNullOrBlank()) {
-                        promise.reject("TUNNEL_CONNECT_FAILED", snap.lastError)
-                        return@execute
+                    if (snap.attemptId >= attemptId) {
+                        if (snap.connected && snap.activeProfileId == profileId) {
+                            promise.resolve(snapshotToWritableMap(snap))
+                            return@execute
+                        }
+                        if (!snap.lastError.isNullOrBlank()) {
+                            promise.reject("TUNNEL_CONNECT_FAILED", snap.lastError)
+                            return@execute
+                        }
                     }
                     Thread.sleep(80)
                 }
 
                 val finalSnap = NexusWanVpnService.runtimeSnapshot
-                if (!finalSnap.lastError.isNullOrBlank()) {
+                if (finalSnap.attemptId >= attemptId && !finalSnap.lastError.isNullOrBlank()) {
                     promise.reject("TUNNEL_CONNECT_FAILED", finalSnap.lastError)
                 } else {
                     promise.resolve(snapshotToWritableMap(finalSnap))

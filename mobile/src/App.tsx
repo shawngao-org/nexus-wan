@@ -10,7 +10,11 @@ import {
   View,
 } from 'react-native';
 import brandLogo from './assets/logo.png';
-import { NexusAPIError } from '@nexuswan/shared';
+import {
+  NEXUSWAN_VERSION,
+  NexusAPIError,
+  createEmptyTunnelMetrics,
+} from '@nexuswan/shared';
 import { EnrollSheet } from './components/EnrollSheet';
 import { Icon, type IconName } from './components/icons';
 import { IconButton, ToastProvider, useToast } from './components/primitives';
@@ -38,21 +42,6 @@ import { ThemeProvider, useAppTheme } from './theme/theme';
 
 type NavTab = 'connect' | 'peers' | 'quota' | 'settings';
 
-const EMPTY_METRICS: TunnelLiveMetrics = {
-  connected: false,
-  profile_id: null,
-  interface_name: null,
-  assigned_ip: null,
-  uptime_sec: 0,
-  rx_bytes: 0,
-  tx_bytes: 0,
-  rx_bps: 0,
-  tx_bps: 0,
-  last_handshake_ago_sec: null,
-  handshake_rtt_ms: null,
-  packet_loss_pct: 0,
-};
-
 function MobileWorkspace() {
   const { colors, safe } = useAppTheme();
   const toast = useToast();
@@ -62,7 +51,7 @@ function MobileWorkspace() {
   const [hostInfo, setHostInfo] = useState<MobileHostInfo>({
     device_name: 'Android',
     device_os: 'android',
-    app_version: '0.1.0',
+    app_version: NEXUSWAN_VERSION,
   });
 
   const [profiles, setProfiles] = useState<EnrolledProfile[]>([]);
@@ -76,13 +65,22 @@ function MobileWorkspace() {
     assigned_ip: null,
     last_error: null,
   });
-  const [metrics, setMetrics] = useState<TunnelLiveMetrics>(EMPTY_METRICS);
+  const [metrics, setMetrics] = useState<TunnelLiveMetrics>(createEmptyTunnelMetrics);
 
   const [enrollOpen, setEnrollOpen] = useState(false);
   const [deepLinkUri, setDeepLinkUri] = useState('');
   const [toggling, setToggling] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const syncInFlightRef = useRef(false);
+  const postConnectSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (postConnectSyncTimerRef.current) {
+        clearTimeout(postConnectSyncTimerRef.current);
+      }
+    };
+  }, []);
 
   const activeProfile = useMemo(
     () =>
@@ -259,10 +257,11 @@ function MobileWorkspace() {
       } catch (err) {
         if (err instanceof NexusAPIError && err.code === 'CLIENT_TOKEN_REVOKED') {
           if (
-            vpnStatus.connected &&
-            vpnStatus.active_profile_id === target.profile_id
+            vpnStatusRef.current.connected &&
+            vpnStatusRef.current.active_profile_id === target.profile_id
           ) {
             const st = await vpnBridge.disconnectTunnel();
+            vpnStatusRef.current = st;
             setVpnStatus(st);
           }
           toast.error('设备凭证已失效', '该设备可能已在管理面板中被移除');
@@ -277,7 +276,7 @@ function MobileWorkspace() {
         if (manual) setSyncing(false);
       }
     },
-    [toast, vpnStatus.active_profile_id, vpnStatus.connected],
+    [toast],
   );
 
   // Subscribe to native Android VpnService broadcasts & trigger instant sync on foreground resume
@@ -286,7 +285,7 @@ function MobileWorkspace() {
       vpnStatusRef.current = nextStatus;
       setVpnStatus(nextStatus);
       if (!nextStatus.connected) {
-        setMetrics(EMPTY_METRICS);
+        setMetrics(createEmptyTunnelMetrics());
       }
     });
 
@@ -314,7 +313,7 @@ function MobileWorkspace() {
   // 1-second live telemetry polling while VPN tunnel is active
   useEffect(() => {
     if (!vpnStatus.connected) {
-      setMetrics(EMPTY_METRICS);
+      setMetrics(createEmptyTunnelMetrics());
       return;
     }
     let mounted = true;
@@ -348,6 +347,10 @@ function MobileWorkspace() {
     }
 
     setToggling(true);
+    if (postConnectSyncTimerRef.current) {
+      clearTimeout(postConnectSyncTimerRef.current);
+      postConnectSyncTimerRef.current = null;
+    }
     try {
       if (isCurrentConnected) {
         const st = await vpnBridge.disconnectTunnel();
@@ -373,8 +376,9 @@ function MobileWorkspace() {
           toast.success(`已连接至「${activeProfile.config.network_name}」`);
           void syncProfile(activeProfile, false, true);
           if (activeProfile.config.driver_type === 'headscale') {
-            setTimeout(() => {
-              void syncProfile(activeProfile, false, true);
+            postConnectSyncTimerRef.current = setTimeout(() => {
+              postConnectSyncTimerRef.current = null;
+              void syncProfile(activeProfile, false);
             }, 1500);
           }
         }

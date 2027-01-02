@@ -1,5 +1,13 @@
 import { NativeEventEmitter, NativeModules, StatusBar } from 'react-native';
-import type { PublicTunnelSpec } from '@nexuswan/shared';
+import {
+  NEXUSWAN_VERSION,
+  createEmptyTunnelMetrics,
+  type PeerPingResult,
+  type PublicTunnelSpec,
+  type TunnelLiveMetrics,
+} from '@nexuswan/shared';
+
+export { createEmptyTunnelMetrics, type PeerPingResult, type TunnelLiveMetrics };
 
 export interface MobileHostInfo {
   device_name: string;
@@ -22,32 +30,6 @@ export interface VpnStatusReport {
   interface_name: string | null;
   assigned_ip: string | null;
   last_error: string | null;
-}
-
-export interface TunnelLiveMetrics {
-  connected: boolean;
-  profile_id: string | null;
-  interface_name: string | null;
-  assigned_ip: string | null;
-  driver_type?: string;
-  uptime_sec: number;
-  rx_bytes: number;
-  tx_bytes: number;
-  rx_bps: number;
-  tx_bps: number;
-  last_handshake_ago_sec: number | null;
-  handshake_rtt_ms: number | null;
-  packet_loss_pct: number;
-  disco_public_key?: string | null;
-  discovered_endpoints?: string[];
-  derp_connected?: boolean;
-  p2p_direct_peers?: number;
-}
-
-export interface PeerPingResult {
-  address: string;
-  reachable: boolean;
-  latency_ms: number | null;
 }
 
 interface NativeNexusWanVpnSpec {
@@ -109,7 +91,7 @@ export const vpnBridge = {
       return {
         device_name: 'Android-Device',
         device_os: 'android',
-        app_version: '0.1.0',
+        app_version: NEXUSWAN_VERSION,
       };
     }
   },
@@ -212,20 +194,7 @@ export const vpnBridge = {
     try {
       return await requireModule().getLiveMetrics();
     } catch {
-      return {
-        connected: false,
-        profile_id: null,
-        interface_name: null,
-        assigned_ip: null,
-        uptime_sec: 0,
-        rx_bytes: 0,
-        tx_bytes: 0,
-        rx_bps: 0,
-        tx_bps: 0,
-        last_handshake_ago_sec: null,
-        handshake_rtt_ms: null,
-        packet_loss_pct: 0,
-      };
+      return createEmptyTunnelMetrics();
     }
   },
 

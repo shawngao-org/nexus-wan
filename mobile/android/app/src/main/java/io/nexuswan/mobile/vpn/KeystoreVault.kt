@@ -12,16 +12,15 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Hardware-backed Android Keystore AES-256-GCM vault isolating device WireGuard private keys.
- * Private keys never leave native code or appear in JavaScript memory.
+ * Hardware-backed Android Keystore AES-256-GCM vault isolating device WireGuard private keys
+ * and encrypting sensitive profile device tokens at rest.
  */
 class KeystoreVault(context: Context) {
     private val appCtx = context.applicationContext
     private val keyPrefs = appCtx.getSharedPreferences(PREFS_KEY_VAULT, Context.MODE_PRIVATE)
     private val storePrefs = appCtx.getSharedPreferences(PREFS_APP_STORE, Context.MODE_PRIVATE)
 
-    @Synchronized
-    fun ensureKeypair(profileId: String): String {
+    fun ensureKeypair(profileId: String): String = synchronized(VAULT_LOCK) {
         val cleanId = profileId.trim()
         require(cleanId.isNotEmpty()) { "profileId 不能为空" }
 
@@ -42,19 +41,17 @@ class KeystoreVault(context: Context) {
             .putString(privKeySlot(cleanId), sealedPriv)
             .putString(pubKeySlot(cleanId), pubB64)
             .apply()
-        return pubB64
+        pubB64
     }
 
-    @Synchronized
-    fun loadPrivateKey(profileId: String): String {
+    fun loadPrivateKey(profileId: String): String = synchronized(VAULT_LOCK) {
         val cleanId = profileId.trim()
         val sealed = keyPrefs.getString(privKeySlot(cleanId), null)
             ?: throw IllegalStateException("未找到该专网的本地加密私钥，请重新接入专网")
-        return openWithAad(sealed, cleanId)
+        openWithAad(sealed, cleanId)
     }
 
-    @Synchronized
-    fun deleteKeypair(profileId: String) {
+    fun deleteKeypair(profileId: String) = synchronized(VAULT_LOCK) {
         val cleanId = profileId.trim()
         keyPrefs.edit()
             .remove(privKeySlot(cleanId))
@@ -62,12 +59,34 @@ class KeystoreVault(context: Context) {
             .apply()
     }
 
-    fun getAppValue(key: String): String? = storePrefs.getString(key, null)
+    fun getAppValue(key: String): String? = synchronized(VAULT_LOCK) {
+        val raw = storePrefs.getString(key, null) ?: return null
+        if (key == SENSITIVE_PROFILES_KEY) {
+            return if (raw.startsWith(ENCRYPTED_VALUE_PREFIX)) {
+                runCatching {
+                    openWithAad(raw.removePrefix(ENCRYPTED_VALUE_PREFIX), key)
+                }.getOrNull()
+            } else {
+                // Transparently upgrade legacy plaintext JSON profiles to Keystore AES-256-GCM
+                runCatching {
+                    val sealed = ENCRYPTED_VALUE_PREFIX + sealWithAad(raw, key)
+                    storePrefs.edit().putString(key, sealed).apply()
+                }
+                raw
+            }
+        }
+        raw
+    }
 
-    fun setAppValue(key: String, value: String?) {
+    fun setAppValue(key: String, value: String?) = synchronized(VAULT_LOCK) {
         val editor = storePrefs.edit()
         if (value == null) {
             editor.remove(key)
+        } else if (key == SENSITIVE_PROFILES_KEY) {
+            val stored = runCatching {
+                ENCRYPTED_VALUE_PREFIX + sealWithAad(value, key)
+            }.getOrDefault(value)
+            editor.putString(key, stored)
         } else {
             editor.putString(key, value)
         }
@@ -110,9 +129,10 @@ class KeystoreVault(context: Context) {
 
     private fun openWithAad(encoded: String, aad: String): String {
         val combined = Base64.decode(encoded, Base64.NO_WRAP)
-        require(combined.size > 13) { "本地密钥密文已损坏" }
+        require(combined.size > 29) { "本地密钥密文已损坏" }
         val ivLen = combined[0].toInt() and 0xFF
-        require(ivLen in 12..16 && combined.size > 1 + ivLen) { "本地密钥 IV 参数异常" }
+        // Require 12..16-byte IV + 16-byte AES-GCM authentication tag + >= 1 byte plaintext
+        require(ivLen in 12..16 && combined.size > 1 + ivLen + 16) { "本地密钥 IV 或认证标签长度异常" }
 
         val iv = combined.copyOfRange(1, 1 + ivLen)
         val ct = combined.copyOfRange(1 + ivLen, combined.size)
@@ -128,10 +148,13 @@ class KeystoreVault(context: Context) {
     private fun pubKeySlot(profileId: String) = "pub_v1_$profileId"
 
     companion object {
+        private val VAULT_LOCK = Any()
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val MASTER_KEY_ALIAS = "nexuswan_master_aes_v1"
         private const val AES_GCM_TRANSFORM = "AES/GCM/NoPadding"
         private const val PREFS_KEY_VAULT = "nexuswan_keystore_vault"
         private const val PREFS_APP_STORE = "nexuswan_app_store"
+        private const val SENSITIVE_PROFILES_KEY = "nxw_mobile_profiles_v1"
+        private const val ENCRYPTED_VALUE_PREFIX = "encv1:"
     }
 }

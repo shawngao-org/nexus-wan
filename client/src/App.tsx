@@ -12,6 +12,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  NEXUSWAN_VERSION,
+  createEmptyTunnelMetrics,
   formatBytes,
   formatDriverBadge,
   mergePreservedMeshPeerEndpoints,
@@ -59,23 +61,6 @@ function createEmptyWaveform(): DualSeriesPoint[] {
   ];
 }
 
-function createEmptyMetrics(): TunnelLiveMetrics {
-  return {
-    connected: false,
-    profile_id: null,
-    interface_name: null,
-    assigned_ip: null,
-    uptime_sec: 0,
-    rx_bytes: 0,
-    tx_bytes: 0,
-    rx_bps: 0,
-    tx_bps: 0,
-    last_handshake_ago_sec: null,
-    handshake_rtt_ms: null,
-    packet_loss_pct: 0,
-  };
-}
-
 export function App() {
   const toast = useToast();
   const inTauri = isTauriRuntime();
@@ -83,7 +68,7 @@ export function App() {
   const [hostInfo, setHostInfo] = useState<ClientHostInfo>({
     device_name: 'NexusWAN-Desktop',
     device_os: 'macos',
-    app_version: '0.1.0',
+    app_version: NEXUSWAN_VERSION,
   });
 
   const [profiles, setProfiles] = useState<EnrolledProfile[]>(() => loadProfiles());
@@ -96,7 +81,7 @@ export function App() {
 
   const [daemonStatus, setDaemonStatus] = useState<DaemonStatusReport>({
     running: false,
-    version: '0.1.0',
+    version: NEXUSWAN_VERSION,
     connected: false,
     active_profile_id: null,
     active_network_name: null,
@@ -104,7 +89,7 @@ export function App() {
     assigned_ip: null,
   });
 
-  const [metrics, setMetrics] = useState<TunnelLiveMetrics>(createEmptyMetrics);
+  const [metrics, setMetrics] = useState<TunnelLiveMetrics>(createEmptyTunnelMetrics);
 
   const [waveform, setWaveform] = useState<DualSeriesPoint[]>(createEmptyWaveform);
   const [installingDaemon, setInstallingDaemon] = useState(false);
@@ -131,6 +116,19 @@ export function App() {
   const metricsRef = useRef(metrics);
   metricsRef.current = metrics;
   const togglingTunnelRef = useRef(false);
+  const postConnectSyncTimerRef = useRef<number | undefined>(undefined);
+  const copySelfIpTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      if (postConnectSyncTimerRef.current !== undefined) {
+        window.clearTimeout(postConnectSyncTimerRef.current);
+      }
+      if (copySelfIpTimerRef.current !== undefined) {
+        window.clearTimeout(copySelfIpTimerRef.current);
+      }
+    };
+  }, []);
 
   const setProfileSelfOnline = useCallback((profileId: string, online: boolean) => {
     setProfiles((prev) =>
@@ -164,7 +162,7 @@ export function App() {
   // 1-second live dataplane telemetry & throughput waveform poller while connected
   useEffect(() => {
     if (!daemonStatus.connected) {
-      setMetrics(createEmptyMetrics());
+      setMetrics(createEmptyTunnelMetrics());
       return;
     }
 
@@ -256,7 +254,7 @@ export function App() {
           const st = await tauriBridge.disconnectTunnel();
           daemonStatusRef.current = st;
           setDaemonStatus(st);
-          setMetrics(createEmptyMetrics());
+          setMetrics(createEmptyTunnelMetrics());
           setWaveform(createEmptyWaveform());
           setProfileSelfOnline(target.profile_id, false);
           void api.disconnectClientTunnel(target.device_token).catch(() => undefined);
@@ -350,8 +348,12 @@ export function App() {
           setDaemonStatus(st);
         }
 
-        setMetrics(createEmptyMetrics());
+        setMetrics(createEmptyTunnelMetrics());
         setWaveform(createEmptyWaveform());
+        if (postConnectSyncTimerRef.current !== undefined) {
+          window.clearTimeout(postConnectSyncTimerRef.current);
+          postConnectSyncTimerRef.current = undefined;
+        }
         const st = await tauriBridge.connectTunnel(
           target.profile_id,
           toPublicTunnelSpec(target.config),
@@ -365,8 +367,9 @@ export function App() {
         );
         void performProfileSync(target, false, st.connected);
         if (st.connected && target.config.driver_type === 'headscale') {
-          window.setTimeout(() => {
-            void performProfileSync(target, false, true);
+          postConnectSyncTimerRef.current = window.setTimeout(() => {
+            postConnectSyncTimerRef.current = undefined;
+            void performProfileSync(target, false);
           }, 1500);
         }
       } catch (err) {
@@ -415,7 +418,7 @@ export function App() {
           if (mounted) {
             daemonStatusRef.current = st;
             setDaemonStatus(st);
-            setMetrics(createEmptyMetrics());
+            setMetrics(createEmptyTunnelMetrics());
             setWaveform(createEmptyWaveform());
             toast.info('已从系统托盘断开虚拟专网隧道');
           }
@@ -494,11 +497,15 @@ export function App() {
       if (togglingTunnelRef.current) return;
       togglingTunnelRef.current = true;
       setTogglingTunnel(true);
+      if (postConnectSyncTimerRef.current !== undefined) {
+        window.clearTimeout(postConnectSyncTimerRef.current);
+        postConnectSyncTimerRef.current = undefined;
+      }
       try {
         const st = await tauriBridge.disconnectTunnel();
         daemonStatusRef.current = st;
         setDaemonStatus(st);
-        setMetrics(createEmptyMetrics());
+        setMetrics(createEmptyTunnelMetrics());
         setWaveform(createEmptyWaveform());
         notifyProfileDisconnected(activeProfile, true);
         toast.info(`已断开专网「${activeProfile.config.network_name}」`);
@@ -532,10 +539,14 @@ export function App() {
     setConfirmDeleteOpen(false);
 
     if (daemonStatus.connected && daemonStatus.active_profile_id === target.profile_id) {
+      if (postConnectSyncTimerRef.current !== undefined) {
+        window.clearTimeout(postConnectSyncTimerRef.current);
+        postConnectSyncTimerRef.current = undefined;
+      }
       const st = await tauriBridge.disconnectTunnel();
       daemonStatusRef.current = st;
       setDaemonStatus(st);
-      setMetrics(createEmptyMetrics());
+      setMetrics(createEmptyTunnelMetrics());
       setWaveform(createEmptyWaveform());
       notifyProfileDisconnected(target, false);
     }
@@ -561,7 +572,10 @@ export function App() {
     if (!ok) return;
     setCopiedSelfIp(true);
     toast.info(`已复制本机专网 IP: ${primaryAssignedIp}`);
-    window.setTimeout(() => setCopiedSelfIp(false), 1600);
+    if (copySelfIpTimerRef.current !== undefined) {
+      window.clearTimeout(copySelfIpTimerRef.current);
+    }
+    copySelfIpTimerRef.current = window.setTimeout(() => setCopiedSelfIp(false), 1600);
   };
 
   const isSuspended = Boolean(
@@ -867,7 +881,16 @@ export function App() {
         defaultServerUrl={activeProfile?.server_url}
         onClose={() => setOnboardingOpen(false)}
         onEnrolled={(newProfile) => {
-          setProfiles((prev) => [newProfile, ...prev]);
+          setProfiles((prev) => [
+            newProfile,
+            ...prev.filter(
+              (p) =>
+                !(
+                  p.server_url === newProfile.server_url &&
+                  p.config.network_id === newProfile.config.network_id
+                ),
+            ),
+          ]);
           setActiveProfileId(newProfile.profile_id);
           setOnboardingOpen(false);
         }}

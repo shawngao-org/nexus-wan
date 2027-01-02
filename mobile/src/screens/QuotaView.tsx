@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import {
   NexusAPIError,
+  PEER_QUOTA_STATUS_META,
   createScopedApiClient,
   formatBytes,
   formatDateTime,
@@ -60,14 +61,16 @@ export function QuotaView({
     ? Math.min(100, Math.round((q.traffic_used_bytes / q.traffic_limit_bytes) * 100))
     : 0;
 
-  const statusMeta =
-    q.status === 'active'
-      ? { label: '正常生效', tone: 'success' as const }
-      : q.status === 'suspended_quota'
-        ? { label: '流量耗尽', tone: 'danger' as const }
-        : q.status === 'suspended_expired'
-          ? { label: '授权到期', tone: 'warning' as const }
-          : { label: '已停用', tone: 'danger' as const };
+  const rawMeta = PEER_QUOTA_STATUS_META[q.status];
+  const statusMeta = rawMeta
+    ? {
+        label: rawMeta.label,
+        tone: (rawMeta.tone === 'neutral' ? 'warning' : rawMeta.tone) as
+          | 'success'
+          | 'warning'
+          | 'danger',
+      }
+    : { label: '已停用', tone: 'danger' as const };
 
   const handlePasteCode = async () => {
     const text = (await vpnBridge.clipboardRead()).trim();

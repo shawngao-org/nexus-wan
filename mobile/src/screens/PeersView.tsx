@@ -77,16 +77,17 @@ export function PeersView({
   };
 
   const handlePingAll = async () => {
-    if (peers.length === 0) return;
+    const targets = filteredPeers.filter((p) => p.peer_id !== profile.peer_id);
+    if (targets.length === 0) return;
     setSweeping(true);
     const loadingInit: Record<string, 'loading'> = {};
-    for (const p of peers) {
+    for (const p of targets) {
       loadingInit[p.assigned_ip_v4] = 'loading';
     }
     setPingMap((prev) => ({ ...prev, ...loadingInit }));
 
     await Promise.all(
-      peers.map(async (p) => {
+      targets.map(async (p) => {
         const res = await vpnBridge.pingLanPeer(p.assigned_ip_v4);
         setPingMap((prev) => ({ ...prev, [p.assigned_ip_v4]: res }));
       }),
@@ -94,7 +95,9 @@ export function PeersView({
     setSweeping(false);
   };
 
-  const onlineCount = peers.filter((p) => p.online).length;
+  const onlineCount = peers.filter((p) =>
+    p.peer_id === profile.peer_id ? isConnected : p.online,
+  ).length;
 
   return (
     <ScrollView
@@ -150,6 +153,7 @@ export function PeersView({
         <View style={{ gap: 10 }}>
           {filteredPeers.map((peer) => {
             const isSelf = peer.peer_id === profile.peer_id;
+            const isPeerOnline = isSelf ? isConnected : peer.online;
             const probe = pingMap[peer.assigned_ip_v4];
             const osIcon = iconForDeviceOs(peer.device_os);
 
@@ -160,10 +164,10 @@ export function PeersView({
                   style={[
                     styles.osIconBox,
                     {
-                      backgroundColor: peer.online
+                      backgroundColor: isPeerOnline
                         ? colors.primarySoft
                         : colors.surfaceMuted,
-                      borderColor: peer.online
+                      borderColor: isPeerOnline
                         ? colors.primaryBorder
                         : colors.border,
                     },
@@ -172,7 +176,7 @@ export function PeersView({
                   <Icon
                     name={osIcon}
                     size={18}
-                    color={peer.online ? colors.primaryText : colors.textMuted}
+                    color={isPeerOnline ? colors.primaryText : colors.textMuted}
                   />
                 </View>
 
@@ -185,7 +189,7 @@ export function PeersView({
                       {peer.name}
                     </Text>
                     {isSelf ? <StatusBadge label="本机" tone="accent" /> : null}
-                    <StatusDot state={peer.online ? 'online' : 'offline'} />
+                    <StatusDot state={isPeerOnline ? 'online' : 'offline'} />
                   </View>
 
                   <Pressable
@@ -223,13 +227,15 @@ export function PeersView({
                     />
                   ) : null}
 
-                  <ActionButton
-                    label="测速"
-                    size="sm"
-                    variant="secondary"
-                    disabled={!isConnected}
-                    onPress={() => void handlePingSingle(peer.assigned_ip_v4)}
-                  />
+                  {!isSelf ? (
+                    <ActionButton
+                      label="测速"
+                      size="sm"
+                      variant="secondary"
+                      disabled={!isConnected}
+                      onPress={() => void handlePingSingle(peer.assigned_ip_v4)}
+                    />
+                  ) : null}
                 </View>
               </Card>
             );

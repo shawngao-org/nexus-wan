@@ -17,6 +17,8 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 data class VpnRuntimeSnapshot(
     val connected: Boolean = false,
@@ -25,42 +27,64 @@ data class VpnRuntimeSnapshot(
     val interfaceName: String? = null,
     val assignedIp: String? = null,
     val lastError: String? = null,
+    val attemptId: Long = 0L,
 )
 
 class NexusWanVpnService : VpnService() {
-    private val serviceLock = Any()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CONNECT -> {
                 val profileId = intent.getStringExtra(EXTRA_PROFILE_ID).orEmpty()
                 val specJson = intent.getStringExtra(EXTRA_SPEC_JSON).orEmpty()
-                handleConnect(profileId, specJson)
+                val attemptId = intent.getLongExtra(EXTRA_ATTEMPT_ID, 0L)
+                    .takeIf { it > 0L } ?: nextAttemptId()
+                // Promote to foreground immediately on main thread so Android 8+ 5s FGS budget never times out
+                // while Keystore / DNS / JNI setup executes on `serviceExecutor`.
+                promoteForeground("正在连接...", "初始化加密组网隧道")
+                serviceExecutor.execute {
+                    handleConnect(profileId, specJson, attemptId)
+                }
             }
             ACTION_HOT_RELOAD -> {
                 val profileId = intent.getStringExtra(EXTRA_PROFILE_ID).orEmpty()
                 val specJson = intent.getStringExtra(EXTRA_SPEC_JSON).orEmpty()
-                handleHotReload(profileId, specJson)
+                serviceExecutor.execute {
+                    handleHotReload(profileId, specJson)
+                }
             }
             ACTION_DISCONNECT -> {
-                handleDisconnect(stopSelfService = true)
+                serviceExecutor.execute {
+                    handleDisconnect(stopSelfService = true)
+                }
             }
         }
         return START_STICKY
     }
 
     override fun onRevoke() {
-        handleDisconnect(stopSelfService = true)
+        serviceExecutor.execute {
+            handleDisconnect(stopSelfService = true)
+        }
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        handleDisconnect(stopSelfService = false)
+        val self = this
+        serviceExecutor.execute {
+            val shouldCleanup = synchronized(serviceLock) {
+                activeService === self
+            }
+            if (shouldCleanup) {
+                handleDisconnect(stopSelfService = false)
+            }
+        }
         super.onDestroy()
     }
 
-    private fun handleConnect(profileId: String, specJson: String) {
+    private fun handleConnect(profileId: String, specJson: String, attemptId: Long) {
         synchronized(serviceLock) {
+            activeService = this
             try {
                 val spec = PublicTunnelSpecData.fromJson(specJson)
                 val vault = KeystoreVault(applicationContext)
@@ -106,14 +130,19 @@ class NexusWanVpnService : VpnService() {
                         interfaceName = "tun0",
                         assignedIp = primaryCidr.address,
                         lastError = null,
+                        attemptId = attemptId,
                     ),
                 )
             } catch (e: Throwable) {
+                if (activeService === this) {
+                    activeService = null
+                }
                 stopNativeHandleLocked()
                 updateSnapshot(
                     VpnRuntimeSnapshot(
                         connected = false,
                         lastError = e.message ?: "建立专网隧道失败",
+                        attemptId = attemptId,
                     ),
                 )
                 stopForegroundCompat()
@@ -155,17 +184,20 @@ class NexusWanVpnService : VpnService() {
                 // Fall back to full reconnect below
             }
 
-            handleConnect(profileId, specJson)
+            handleConnect(profileId, specJson, nextAttemptId())
         }
     }
 
     private fun handleDisconnect(stopSelfService: Boolean) {
         val disconnectedProfileId: String?
         synchronized(serviceLock) {
+            if (activeService === this) {
+                activeService = null
+            }
             val prev = runtimeSnapshot
             disconnectedProfileId = if (prev.connected) prev.activeProfileId else null
             stopNativeHandleLocked()
-            updateSnapshot(VpnRuntimeSnapshot(connected = false))
+            updateSnapshot(VpnRuntimeSnapshot(connected = false, attemptId = prev.attemptId))
             if (stopSelfService) {
                 stopForegroundCompat()
             }
@@ -173,11 +205,11 @@ class NexusWanVpnService : VpnService() {
 
         if (!disconnectedProfileId.isNullOrBlank()) {
             notifyServerDisconnectAsync(applicationContext, disconnectedProfileId) {
-                if (stopSelfService && !runtimeSnapshot.connected) {
+                if (stopSelfService && activeService == null && !runtimeSnapshot.connected) {
                     stopSelf()
                 }
             }
-        } else if (stopSelfService) {
+        } else if (stopSelfService && activeService == null && !runtimeSnapshot.connected) {
             stopSelf()
         }
     }
@@ -261,9 +293,11 @@ class NexusWanVpnService : VpnService() {
             addedRoutes.add(directKey)
         }
 
+        var hasIpv4ExitRoute = false
         for (rawRoute in spec.allowedIps) {
             val trimmed = rawRoute.trim()
             if (trimmed == "0.0.0.0/0") {
+                hasIpv4ExitRoute = true
                 // Split default routes preserve local LAN routing priorities cleanly on Android
                 if (addedRoutes.add("0.0.0.0/1")) builder.addRoute("0.0.0.0", 1)
                 if (addedRoutes.add("128.0.0.0/1")) builder.addRoute("128.0.0.0", 1)
@@ -273,6 +307,14 @@ class NexusWanVpnService : VpnService() {
             val key = "${parsed.networkAddress}/${parsed.prefixLength}"
             if (addedRoutes.add(key)) {
                 builder.addRoute(parsed.networkAddress, parsed.prefixLength)
+            }
+        }
+
+        // Prevent dual-stack global IPv6 traffic bypass when an IPv4-only Exit Node (`0.0.0.0/0`) is active
+        if (hasIpv4ExitRoute && spec.allowedIps.none { it.contains(':') }) {
+            runCatching {
+                builder.addAddress("fd00:6e78:7700::ffff", 128)
+                builder.addRoute("2000::", 3)
             }
         }
 
@@ -378,9 +420,19 @@ class NexusWanVpnService : VpnService() {
 
         const val EXTRA_PROFILE_ID = "profile_id"
         const val EXTRA_SPEC_JSON = "spec_json"
+        const val EXTRA_ATTEMPT_ID = "attempt_id"
 
         private const val NOTIFICATION_CHANNEL_ID = "nexuswan_vpn_channel"
         private const val NOTIFICATION_ID = 10420
+
+        private val serviceLock = Any()
+        private val attemptCounter = AtomicLong(1L)
+        private val serviceExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "nxw-vpn-service").apply { isDaemon = true }
+        }
+
+        @Volatile
+        private var activeService: NexusWanVpnService? = null
 
         @Volatile
         private var nativeHandle: Long = 0L
@@ -393,6 +445,17 @@ class NexusWanVpnService : VpnService() {
             private set
 
         private val listeners = CopyOnWriteArraySet<(VpnRuntimeSnapshot) -> Unit>()
+
+        fun nextAttemptId(): Long = attemptCounter.getAndIncrement()
+
+        fun prepareConnectAttempt(): Long {
+            val id = nextAttemptId()
+            val cur = runtimeSnapshot
+            if (!cur.lastError.isNullOrBlank()) {
+                runtimeSnapshot = cur.copy(lastError = null)
+            }
+            return id
+        }
 
         fun addStateListener(listener: (VpnRuntimeSnapshot) -> Unit) {
             listeners.add(listener)
@@ -413,8 +476,9 @@ class NexusWanVpnService : VpnService() {
         }
 
         fun readLiveMetricsJson(): JSONObject {
-            val h = nativeHandle
-            val snap = runtimeSnapshot
+            val (h, snap) = synchronized(serviceLock) {
+                Pair(nativeHandle, runtimeSnapshot)
+            }
             if (h == 0L || !snap.connected) {
                 return JSONObject().apply {
                     put("connected", false)

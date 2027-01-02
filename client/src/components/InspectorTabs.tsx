@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Check,
@@ -12,6 +12,7 @@ import {
   Shield,
 } from 'lucide-react';
 import {
+  PEER_QUOTA_STATUS_META,
   formatBytes,
   formatDateTime,
   formatRateLimitKbps,
@@ -22,13 +23,6 @@ import type { EnrolledProfile } from '../lib/profile-store';
 import { tauriBridge, type PeerPingResult } from '../lib/tauri-bridge';
 
 type InspectorTabKey = 'peers' | 'routes' | 'quota';
-
-const STATUS_LABELS: Record<string, { label: string; tone: 'success' | 'warning' | 'danger' | 'neutral' }> = {
-  active: { label: '正常生效', tone: 'success' },
-  suspended_quota: { label: '流量耗尽停机', tone: 'danger' },
-  suspended_expired: { label: '订阅到期停机', tone: 'warning' },
-  disabled: { label: '已被管理员禁用', tone: 'danger' },
-};
 
 export function InspectorTabs({
   profile,
@@ -43,6 +37,15 @@ export function InspectorTabs({
   const [tab, setTab] = useState<InspectorTabKey>('peers');
   const [peerQuery, setPeerQuery] = useState('');
   const [copiedIp, setCopiedIp] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== undefined) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
   const [pingMap, setPingMap] = useState<Record<string, PeerPingResult | 'loading'>>({});
   const [pingingAll, setPingingAll] = useState(false);
 
@@ -90,7 +93,13 @@ export function InspectorTabs({
     if (!ok) return;
     setCopiedIp(ip);
     toast.info(`已复制内网 IP: ${ip}`);
-    window.setTimeout(() => setCopiedIp((prev) => (prev === ip ? null : prev)), 1500);
+    if (copyTimerRef.current !== undefined) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(
+      () => setCopiedIp((prev) => (prev === ip ? null : prev)),
+      1500,
+    );
   };
 
   const handlePingSingle = async (ip: string) => {
@@ -118,7 +127,7 @@ export function InspectorTabs({
   };
 
   const quota = profile.quota_snapshot;
-  const statusMeta = STATUS_LABELS[quota.status] || { label: quota.status, tone: 'neutral' };
+  const statusMeta = PEER_QUOTA_STATUS_META[quota.status] || { label: quota.status, tone: 'neutral' };
 
   return (
     <Card className="flex flex-col gap-3.5 p-4">

@@ -1,12 +1,22 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
+  NEXUSWAN_VERSION,
+  createEmptyTunnelMetrics,
   generateLocalWireGuardKeyPair,
   toPublicTunnelSpec,
+  type PeerPingResult,
   type PublicTunnelSpec,
+  type TunnelLiveMetrics,
 } from '@nexuswan/shared';
 
-export { toPublicTunnelSpec, type PublicTunnelSpec };
+export {
+  createEmptyTunnelMetrics,
+  toPublicTunnelSpec,
+  type PeerPingResult,
+  type PublicTunnelSpec,
+  type TunnelLiveMetrics,
+};
 
 export interface ClientHostInfo {
   device_name: string;
@@ -25,32 +35,6 @@ export interface DaemonStatusReport {
   binary_sha256?: string;
   capabilities?: string[];
   needs_upgrade?: boolean;
-}
-
-export interface TunnelLiveMetrics {
-  connected: boolean;
-  profile_id: string | null;
-  interface_name: string | null;
-  assigned_ip: string | null;
-  driver_type?: string;
-  uptime_sec: number;
-  rx_bytes: number;
-  tx_bytes: number;
-  rx_bps: number;
-  tx_bps: number;
-  last_handshake_ago_sec: number | null;
-  handshake_rtt_ms: number | null;
-  packet_loss_pct: number;
-  disco_public_key?: string | null;
-  discovered_endpoints?: string[];
-  derp_connected?: boolean;
-  p2p_direct_peers?: number;
-}
-
-export interface PeerPingResult {
-  address: string;
-  reachable: boolean;
-  latency_ms: number | null;
 }
 
 interface CommandErrorPayload {
@@ -104,7 +88,7 @@ export const tauriBridge = {
       return {
         device_name: 'NexusWAN-Preview',
         device_os: os,
-        app_version: '0.1.0',
+        app_version: NEXUSWAN_VERSION,
       };
     }
     return callTauri<ClientHostInfo>('client_host_info');
@@ -114,7 +98,7 @@ export const tauriBridge = {
     if (!isTauriRuntime()) {
       return {
         running: false,
-        version: '0.1.0',
+        version: NEXUSWAN_VERSION,
         connected: false,
         active_profile_id: null,
         active_network_name: null,
@@ -167,20 +151,7 @@ export const tauriBridge = {
 
   async getLiveMetrics(): Promise<TunnelLiveMetrics> {
     if (!isTauriRuntime()) {
-      return {
-        connected: false,
-        profile_id: null,
-        interface_name: null,
-        assigned_ip: null,
-        uptime_sec: 0,
-        rx_bytes: 0,
-        tx_bytes: 0,
-        rx_bps: 0,
-        tx_bps: 0,
-        last_handshake_ago_sec: null,
-        handshake_rtt_ms: null,
-        packet_loss_pct: 0,
-      };
+      return createEmptyTunnelMetrics();
     }
     return callTauri<TunnelLiveMetrics>('tunnel_live_metrics');
   },
