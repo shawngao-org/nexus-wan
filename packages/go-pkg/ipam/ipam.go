@@ -35,13 +35,52 @@ func ValidateOptionalCIDRv6(cidr string) (string, error) {
 		return "", nil
 	}
 	prefix, err := netip.ParsePrefix(trimmed)
-	if err != nil || !prefix.Addr().Is6() {
-		return "", apperr.BadRequest(fmt.Sprintf("无效的 IPv6 CIDR 网段: %s", cidr))
+	if err != nil || !prefix.Addr().Is6() || prefix.Addr().Is4In6() {
+		return "", apperr.BadRequest(fmt.Sprintf("无效的纯 IPv6 CIDR 网段: %s", cidr))
 	}
 	if prefix.Bits() < 48 || prefix.Bits() > 120 {
 		return "", apperr.BadRequest("IPv6 组网网段掩码长度需在 /48 到 /120 之间")
 	}
 	return prefix.Masked().String(), nil
+}
+
+// ValidateRoutableSubnetCIDR validates a user-configured IPv4 subnet route (or 0.0.0.0/0 exit node),
+// rejecting loopback (127.0.0.0/8), link-local/IMDS (169.254.0.0/16), multicast (224.0.0.0/4),
+// broadcast (255.255.255.255/32), and non-default prefixes that overlap the network's own overlay CIDR.
+func ValidateRoutableSubnetCIDR(cidr string, overlayCIDRv4 string) (netip.Prefix, error) {
+	prefix, err := netip.ParsePrefix(strings.TrimSpace(cidr))
+	if err != nil || !prefix.Addr().Is4() {
+		return netip.Prefix{}, apperr.BadRequest(fmt.Sprintf("无效的 IPv4 路由网段 CIDR: %s", cidr))
+	}
+	masked := prefix.Masked()
+	addr := masked.Addr()
+
+	// Allow explicit 0.0.0.0/0 full-tunnel Exit Node route
+	if masked.Bits() == 0 {
+		if !addr.IsUnspecified() {
+			return netip.Prefix{}, apperr.BadRequest("全流量出口路由必须写为 0.0.0.0/0")
+		}
+		return masked, nil
+	}
+
+	if addr.IsLoopback() || netip.MustParsePrefix("127.0.0.0/8").Overlaps(masked) {
+		return netip.Prefix{}, apperr.BadRequest("禁止将本地回环网段 (127.0.0.0/8) 配置为子网路由")
+	}
+	if addr.IsLinkLocalUnicast() || netip.MustParsePrefix("169.254.0.0/16").Overlaps(masked) {
+		return netip.Prefix{}, apperr.BadRequest("禁止将链路本地/云元数据网段 (169.254.0.0/16) 配置为子网路由")
+	}
+	if addr.IsMulticast() || netip.MustParsePrefix("224.0.0.0/4").Overlaps(masked) {
+		return netip.Prefix{}, apperr.BadRequest("禁止将组播网段 (224.0.0.0/4) 配置为子网路由")
+	}
+	if addr == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+		return netip.Prefix{}, apperr.BadRequest("禁止将受限广播地址配置为子网路由")
+	}
+	if overlayPfx, ovErr := netip.ParsePrefix(strings.TrimSpace(overlayCIDRv4)); ovErr == nil {
+		if overlayPfx.Masked().Overlaps(masked) {
+			return netip.Prefix{}, apperr.BadRequest(fmt.Sprintf("子网路由 (%s) 不能与当前虚拟专网网段 (%s) 重叠", masked.String(), overlayPfx.Masked().String()))
+		}
+	}
+	return masked, nil
 }
 
 // GatewayIPv4 returns the first usable host address in the subnet (e.g. 10.100.0.1 for 10.100.0.0/24).

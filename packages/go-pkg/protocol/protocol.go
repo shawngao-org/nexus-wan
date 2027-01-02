@@ -11,7 +11,12 @@ type DriverType string
 const (
 	DriverWireGuard DriverType = "wireguard"
 	DriverHeadscale DriverType = "headscale"
+
+	DefaultAgentUDPPortRange = "51820-51830"
 )
+
+// BuildVersion is the canonical monorepo version shared by Control Plane and Edge Agent (overridable via -ldflags -X).
+var BuildVersion = "0.1.6"
 
 // Capabilities declares which features a driver supports, driving both backend validation and frontend <CapabilityGuard>.
 type Capabilities struct {

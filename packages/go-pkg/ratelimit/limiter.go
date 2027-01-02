@@ -5,6 +5,8 @@ import (
 	"time"
 )
 
+const defaultMaxBuckets = 65536
+
 type bucket struct {
 	tokens   float64
 	lastSeen time.Time
@@ -12,11 +14,12 @@ type bucket struct {
 
 // Limiter implements an in-memory concurrency-safe Token Bucket limiter with automatic stale key eviction.
 type Limiter struct {
-	mu       sync.Mutex
-	ratePerS float64
-	burst    float64
-	idleTTL  time.Duration
-	buckets  map[string]*bucket
+	mu         sync.Mutex
+	ratePerS   float64
+	burst      float64
+	idleTTL    time.Duration
+	maxBuckets int
+	buckets    map[string]*bucket
 }
 
 func NewLimiter(ratePerSec float64, burst int, idleTTL time.Duration) *Limiter {
@@ -24,10 +27,11 @@ func NewLimiter(ratePerSec float64, burst int, idleTTL time.Duration) *Limiter {
 		idleTTL = 10 * time.Minute
 	}
 	return &Limiter{
-		ratePerS: ratePerSec,
-		burst:    float64(burst),
-		idleTTL:  idleTTL,
-		buckets:  make(map[string]*bucket),
+		ratePerS:   ratePerSec,
+		burst:      float64(burst),
+		idleTTL:    idleTTL,
+		maxBuckets: defaultMaxBuckets,
+		buckets:    make(map[string]*bucket),
 	}
 }
 
@@ -39,6 +43,20 @@ func (l *Limiter) Allow(key string) bool {
 
 	b, exists := l.buckets[key]
 	if !exists {
+		if len(l.buckets) >= l.maxBuckets {
+			cutoff := now.Add(-l.idleTTL)
+			for k, item := range l.buckets {
+				if item.lastSeen.Before(cutoff) {
+					delete(l.buckets, k)
+				}
+			}
+			if len(l.buckets) >= l.maxBuckets {
+				for k := range l.buckets {
+					delete(l.buckets, k)
+					break
+				}
+			}
+		}
 		l.buckets[key] = &bucket{
 			tokens:   l.burst - 1,
 			lastSeen: now,

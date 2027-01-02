@@ -13,9 +13,9 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"golang.org/x/crypto/argon2"
-	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/hkdf"
 )
 
@@ -32,15 +32,25 @@ const (
 	vaultArgonMemory  uint32 = 32 * 1024
 	vaultArgonThreads uint8  = 2
 
-	cipherPrefixV2 = "v2:"
+	maxPasswordBytes = 128
+	cipherPrefixV2   = "v2:"
 )
 
-var vaultRootSalt = []byte("nexuswan-master-kdf-root-salt-v2")
+var (
+	vaultRootSalt = []byte("nexuswan-master-kdf-root-salt-v2")
+
+	// dummyPasswordHash is verified against non-existent usernames to equalize login timing (~64 MiB Argon2id).
+	dummyPasswordHashOnce sync.Once
+	dummyPasswordHash     string
+)
 
 // HashPassword hashes a plaintext password using Argon2id in standard PHC format.
 func HashPassword(password string) (string, error) {
 	if len(password) == 0 {
 		return "", errors.New("password cannot be empty")
+	}
+	if len(password) > maxPasswordBytes {
+		return "", errors.New("password exceeds maximum length (128 bytes)")
 	}
 	salt := make([]byte, argonSaltLen)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
@@ -57,6 +67,9 @@ func HashPassword(password string) (string, error) {
 
 // VerifyPassword verifies a plaintext password against an Argon2id PHC string in constant time.
 func VerifyPassword(password, encodedHash string) (bool, error) {
+	if len(password) > maxPasswordBytes {
+		return false, nil
+	}
 	parts := strings.Split(encodedHash, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
 		return false, errors.New("invalid argon2id hash format")
@@ -85,6 +98,21 @@ func VerifyPassword(password, encodedHash string) (bool, error) {
 
 	computed := argon2.IDKey([]byte(password), salt, timeCost, memory, threads, uint32(len(expectedHash)))
 	return subtle.ConstantTimeCompare(computed, expectedHash) == 1, nil
+}
+
+// DummyVerifyPassword performs a full Argon2id verification against an ephemeral startup hash
+// so login attempts for unknown usernames take the same CPU/wall-clock time as valid usernames.
+func DummyVerifyPassword(password string) {
+	dummyPasswordHashOnce.Do(func() {
+		var rnd [24]byte
+		_, _ = io.ReadFull(rand.Reader, rnd[:])
+		if h, err := HashPassword(hex.EncodeToString(rnd[:])); err == nil {
+			dummyPasswordHash = h
+		}
+	})
+	if dummyPasswordHash != "" {
+		_, _ = VerifyPassword(password, dummyPasswordHash)
+	}
 }
 
 // Vault provides Argon2id-stretched, HKDF-separated AES-256-GCM encryption (with context AAD binding)
@@ -210,16 +238,9 @@ func DeriveNodeTokenKeys(nodeToken string) (lookupID string, authPSK []byte, err
 
 // GenerateWireGuardKeyPair creates an RFC 7748 clamped Curve25519 keypair encoded in standard 44-char WireGuard Base64.
 func GenerateWireGuardKeyPair() (privateKeyB64 string, publicKeyB64 string, err error) {
-	var priv [32]byte
-	if _, err := io.ReadFull(rand.Reader, priv[:]); err != nil {
-		return "", "", fmt.Errorf("read random bytes: %w", err)
-	}
-	priv[0] &= 248
-	priv[31] = (priv[31] & 127) | 64
-
-	pub, err := curve25519.X25519(priv[:], curve25519.Basepoint)
+	priv, pub, err := generateEphemeralX25519()
 	if err != nil {
-		return "", "", fmt.Errorf("derive curve25519 public key: %w", err)
+		return "", "", fmt.Errorf("generate curve25519 keypair: %w", err)
 	}
 	return base64.StdEncoding.EncodeToString(priv[:]), base64.StdEncoding.EncodeToString(pub), nil
 }

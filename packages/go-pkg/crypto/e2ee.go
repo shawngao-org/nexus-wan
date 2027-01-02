@@ -21,7 +21,42 @@ import (
 	"golang.org/x/crypto/curve25519"
 )
 
-const handshakeTimestampSkewSec = 300
+const (
+	handshakeTimestampSkewSec = 300
+	handshakeReplayTTLSec     = handshakeTimestampSkewSec*2 + 60
+	maxHandshakeReplayEntries = 16384
+)
+
+var (
+	helloReplayMu   sync.Mutex
+	helloReplaySeen = make(map[string]int64)
+)
+
+func checkAndRecordClientHelloNonce(lookupID, nonceB64 string, nowSec int64) bool {
+	key := lookupID + "|" + nonceB64
+	helloReplayMu.Lock()
+	defer helloReplayMu.Unlock()
+
+	if exp, exists := helloReplaySeen[key]; exists && exp > nowSec {
+		return false
+	}
+	if len(helloReplaySeen) >= maxHandshakeReplayEntries {
+		for k, exp := range helloReplaySeen {
+			if exp <= nowSec {
+				delete(helloReplaySeen, k)
+			}
+		}
+		// Hard bound fallback: evict one arbitrary entry if still at capacity
+		if len(helloReplaySeen) >= maxHandshakeReplayEntries {
+			for k := range helloReplaySeen {
+				delete(helloReplaySeen, k)
+				break
+			}
+		}
+	}
+	helloReplaySeen[key] = nowSec + handshakeReplayTTLSec
+	return true
+}
 
 // JSONFrameConn abstracts *websocket.Conn so this E2EE handshake & transport lives purely in packages/go-pkg/crypto.
 type JSONFrameConn interface {
@@ -185,6 +220,9 @@ func ServerAcceptE2EEHandshake(conn JSONFrameConn, expectedLookupID string, auth
 	clientNonce, err := decodeFixedBytes(clientHello.Nonce, 16)
 	if err != nil {
 		return nil, fmt.Errorf("invalid client nonce: %w", err)
+	}
+	if !checkAndRecordClientHelloNonce(expectedLookupID, clientHello.Nonce, nowSec) {
+		return nil, errors.New("e2ee client hello replay rejected")
 	}
 
 	serverPriv, serverPub, err := generateEphemeralX25519()

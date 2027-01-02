@@ -57,9 +57,10 @@ func GenerateWebAuthnChallenge() (string, error) {
 }
 
 type webauthnClientData struct {
-	Type      string `json:"type"`
-	Challenge string `json:"challenge"`
-	Origin    string `json:"origin"`
+	Type        string `json:"type"`
+	Challenge   string `json:"challenge"`
+	Origin      string `json:"origin"`
+	CrossOrigin bool   `json:"crossOrigin"`
 }
 
 // VerifyWebAuthnClientData validates WebAuthn `clientDataJSON` against expected ceremony type, challenge, and origin.
@@ -70,6 +71,9 @@ func VerifyWebAuthnClientData(rawClientData []byte, expectedType, expectedChalle
 	var cd webauthnClientData
 	if err := json.Unmarshal(rawClientData, &cd); err != nil {
 		return fmt.Errorf("decode clientDataJSON: %w", err)
+	}
+	if cd.CrossOrigin {
+		return errors.New("cross-origin webauthn ceremony is forbidden")
 	}
 	if cd.Type != expectedType {
 		return fmt.Errorf("unexpected clientData type %q", cd.Type)
