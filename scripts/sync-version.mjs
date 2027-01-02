@@ -147,7 +147,7 @@ function syncAllFiles(nextVersion) {
     const prevCodeMatch = src.match(/versionCode\s+(\d+)/);
     const prevName = prevNameMatch ? prevNameMatch[1] : '';
     const prevCode = prevCodeMatch ? Number(prevCodeMatch[1]) : 1;
-    const semverCode = Math.max(1, major * 10000 + minor * 100 + patch);
+    const semverCode = Math.max(1, major * 1000000 + minor * 1000 + patch);
     const nextCode =
       prevName === nextVersion
         ? Math.max(prevCode, semverCode)
@@ -158,23 +158,14 @@ function syncAllFiles(nextVersion) {
       .replace(/versionName\s+"[^"]+"/, `versionName "${nextVersion}"`);
   });
 
-  // 5. Go Edge Agent & Server built-in Client Downloads catalog version
-  for (const rel of [
-    'agent/internal/driver/wireguard/driver_linux.go',
-    'agent/internal/driver/wireguard/driver_other.go',
-  ]) {
-    updateRegexInFile(rel, (src) =>
-      src.replace(/const AgentVersion = "[^"]+"/, `const AgentVersion = "${nextVersion}"`),
-    );
-  }
-
-  updateRegexInFile('server/internal/service/system_service.go', (src) =>
-    src.replace(/const defaultClientReleaseVersion = "[^"]+"/, `const defaultClientReleaseVersion = "${nextVersion}"`),
+  // 5. Go Shared BuildVersion (used by both Control Plane & Edge Agent)
+  updateRegexInFile('packages/go-pkg/protocol/protocol.go', (src) =>
+    src.replace(/var BuildVersion = "[^"]+"/, `var BuildVersion = "${nextVersion}"`),
   );
 
-  // 6. Web Panel ClientDownloadsEditor default version constant
-  updateRegexInFile('panel/src/features/downloads/ClientDownloadsEditor.tsx', (src) =>
-    src.replace(/const DEFAULT_CLIENT_VERSION = '[^']+';/, `const DEFAULT_CLIENT_VERSION = '${nextVersion}';`),
+  // 6. TypeScript Shared NEXUSWAN_VERSION (single source of truth across Panel, Client & Mobile)
+  updateRegexInFile('packages/shared/src/client-profile.ts', (src) =>
+    src.replace(/export const NEXUSWAN_VERSION = '[^']+';/, `export const NEXUSWAN_VERSION = '${nextVersion}';`),
   );
 }
 

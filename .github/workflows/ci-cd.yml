@@ -91,41 +91,49 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           go vet ./packages/go-pkg/... ./server/... ./agent/...
+          GOOS=linux GOARCH=amd64 go vet ./agent/...
           pnpm run build:panel
           pnpm run build:client
           pnpm --filter @nexuswan/mobile typecheck
 
       - name: Compute & commit next version
         id: ver
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_SHA: ${{ github.sha }}
+          GH_REF: ${{ github.ref }}
+          INPUT_CUSTOM_VERSION: ${{ inputs.custom_version }}
+          INPUT_BUMP_MODE: ${{ inputs.bump || 'auto' }}
         run: |
           set -euo pipefail
-          OWNER_LC="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          OWNER_LC="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
           echo "image_owner=${OWNER_LC}" >> "${GITHUB_OUTPUT}"
 
           CURRENT_VER="$(node scripts/sync-version.mjs --current)"
 
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
             echo "version=${CURRENT_VER}" >> "${GITHUB_OUTPUT}"
             echo "tag=v${CURRENT_VER}" >> "${GITHUB_OUTPUT}"
-            echo "build_ref=${{ github.sha }}" >> "${GITHUB_OUTPUT}"
+            echo "build_ref=${GH_SHA}" >> "${GITHUB_OUTPUT}"
             echo "is_release=false" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
 
-          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+          if [[ "${GH_REF}" == refs/tags/v* ]]; then
             TAG_NAME="${GITHUB_REF#refs/tags/}"
             TARGET_VER="${TAG_NAME#v}"
             node scripts/sync-version.mjs "${TARGET_VER}" >/dev/null
             echo "version=${TARGET_VER}" >> "${GITHUB_OUTPUT}"
             echo "tag=${TAG_NAME}" >> "${GITHUB_OUTPUT}"
-            echo "build_ref=${{ github.ref }}" >> "${GITHUB_OUTPUT}"
+            echo "build_ref=${GH_REF}" >> "${GITHUB_OUTPUT}"
             echo "is_release=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
 
           # Branch push or manual workflow_dispatch -> automatically update version & push tag
-          CUSTOM_INPUT="${{ inputs.custom_version }}"
-          BUMP_MODE="${{ inputs.bump || 'auto' }}"
+          CUSTOM_INPUT="${INPUT_CUSTOM_VERSION}"
+          BUMP_MODE="${INPUT_BUMP_MODE}"
 
           if [ -n "${CUSTOM_INPUT}" ]; then
             NEXT_VER="$(node scripts/sync-version.mjs "${CUSTOM_INPUT}")"
@@ -535,7 +543,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: client-android-arm64
-          path: releases/android/NexusWAN-${{ needs.prepare.outputs.version }}-android-arm64-v8a.apk
+          path: |
+            releases/android/NexusWAN-${{ needs.prepare.outputs.version }}-android.apk
+            releases/android/NexusWAN-${{ needs.prepare.outputs.version }}-android-arm64-v8a.apk
           if-no-files-found: error
 
   # ============================================================================

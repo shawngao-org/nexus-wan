@@ -7,7 +7,7 @@ $Version = if ($env:NEXUSWAN_VERSION) {
 } elseif (Test-Path $VersionFile) {
     (Get-Content $VersionFile -Raw).Trim()
 } else {
-    "0.1.0"
+    "0.1.6"
 }
 
 $RustTarget = "x86_64-pc-windows-msvc"
@@ -29,7 +29,12 @@ try {
     Write-Host "==> [2/4] Fetching official signed WinTun amd64 driver DLL..."
     $WintunZip = Join-Path $WorkDir "wintun.zip"
     $WintunExtract = Join-Path $WorkDir "wintun"
+    $ExpectedWintunSha256 = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
     Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $WintunZip -UseBasicParsing
+    $ActualWintunSha256 = (Get-FileHash -Algorithm SHA256 $WintunZip).Hash.ToLower()
+    if ($ActualWintunSha256 -ne $ExpectedWintunSha256) {
+        throw "wintun-0.14.1.zip SHA-256 verification failed! Expected $ExpectedWintunSha256, got $ActualWintunSha256"
+    }
     Expand-Archive -Path $WintunZip -DestinationPath $WintunExtract -Force
     $WintunDll = Join-Path $WintunExtract "wintun\bin\amd64\wintun.dll"
     if (-not (Test-Path $WintunDll)) {

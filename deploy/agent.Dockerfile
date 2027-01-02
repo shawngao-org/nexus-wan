@@ -22,7 +22,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/nexuswa
 FROM alpine:3.21
 
 RUN apk add --no-cache ca-certificates tzdata iproute2 iproute2-tc nftables wireguard-tools && \
-    mkdir -p /var/lib/nexuswan-agent
+    mkdir -p -m 0700 /var/lib/nexuswan-agent && chmod 0700 /var/lib/nexuswan-agent
 
 WORKDIR /app
 COPY --from=builder /out/nexuswan-agent /app/nexuswan-agent

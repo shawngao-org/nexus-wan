@@ -4,7 +4,9 @@ set -eu
 STATE_FILE="/var/lib/nexuswan/headless_profiles.json"
 SOCK_PATH="/var/run/nexuswan-daemon.sock"
 
-mkdir -p /var/lib/nexuswan /var/run
+mkdir -p -m 0700 /var/lib/nexuswan
+chmod 0700 /var/lib/nexuswan
+mkdir -p /var/run
 rm -f "${SOCK_PATH}"
 
 /usr/local/sbin/nexuswan-daemon &
