@@ -58,11 +58,13 @@ type Client struct {
 	stateStore  *state.Store
 	log         *slog.Logger
 
-	connMu  sync.RWMutex
-	current *activeConn
+	connMu    sync.RWMutex
+	current   *activeConn
+	trafficWG sync.WaitGroup
 
 	heartbeatIntervalSec atomic.Int32
 	trafficIntervalSec   atomic.Int32
+	maxDesiredRev        atomic.Int64
 }
 
 func NewClient(
@@ -123,7 +125,11 @@ func (c *Client) SendApplyAck(ack protocol.AgentApplyAckPayload) {
 
 // Run starts the continuous 24/7 local traffic sampling loop and the auto-reconnecting outbound stream loop.
 func (c *Client) Run(ctx context.Context) {
-	go c.continuousTrafficLoop(ctx)
+	c.trafficWG.Add(1)
+	go func() {
+		defer c.trafficWG.Done()
+		c.continuousTrafficLoop(ctx)
+	}()
 
 	backoff := time.Second
 	const maxBackoff = 30 * time.Second
@@ -163,8 +169,10 @@ func (c *Client) Run(ctx context.Context) {
 	}
 }
 
-// FlushBeforeShutdown captures final traffic deltas, attempts immediate delivery, and encrypts any unsent residue to disk.
+// FlushBeforeShutdown waits for background sampling to stop, captures final traffic deltas, and encrypts any unsent residue to disk.
 func (c *Client) FlushBeforeShutdown() {
+	c.trafficWG.Wait()
+
 	sampleCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
@@ -194,14 +202,15 @@ func (c *Client) connectAndServeOnce(ctx context.Context) error {
 	headers := http.Header{}
 	// Only the HKDF-derived public lookup identifier travels in HTTP headers — never NEXUS_NODE_TOKEN!
 	headers.Set("X-Node-ID", c.lookupID)
-	headers.Set("User-Agent", "NexusWAN-EdgeAgent/0.2.0")
+	headers.Set("User-Agent", "NexusWAN-EdgeAgent/"+protocol.BuildVersion)
 
 	ws, _, err := dialer.DialContext(ctx, c.cfg.ServerStreamURL, headers)
 	if err != nil {
 		return err
 	}
 
-	// Execute 1-RTT mutual X25519 ECDH + PSK E2EE handshake before placing session online
+	// Bound pre-auth handshake frame size against OOM DoS before mutual X25519 ECDH + PSK E2EE handshake
+	ws.SetReadLimit(64 * 1024)
 	_ = ws.SetReadDeadline(time.Now().Add(12 * time.Second))
 	_ = ws.SetWriteDeadline(time.Now().Add(12 * time.Second))
 	sessionCipher, hsErr := crypto.ClientPerformE2EEHandshake(ws, c.lookupID, c.authPSK)
@@ -245,8 +254,25 @@ func (c *Client) connectAndServeOnce(ctx context.Context) error {
 	// 2. Immediately flush any traffic deltas buffered while offline
 	c.flushBufferedTraffic()
 
-	// 3. Periodic heartbeat sender for this live session
+	// 3. Periodic heartbeat sender & immediate SIGINT/SIGTERM shutdown unblocker for ws.ReadJSON
 	go c.sessionHeartbeatLoop(sessionCtx, ac)
+	go func() {
+		<-sessionCtx.Done()
+		if ctx.Err() != nil {
+			sampleCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if deltas := c.traffic.CollectDeltas(sampleCtx); len(deltas) > 0 {
+				c.stateStore.BufferTrafficDeltas(deltas)
+			}
+			cancel()
+			c.flushBufferedTraffic()
+			_ = ac.ws.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseGoingAway, "agent shutting down"),
+				time.Now().Add(time.Second),
+			)
+			ac.close()
+		}
+	}()
 
 	// 4. Read and authenticate AEAD-encrypted frames from Control-Plane Server
 	ws.SetReadLimit(10 * 1024 * 1024)
@@ -292,10 +318,19 @@ func (c *Client) handleServerMessage(env protocol.StreamEnvelope) {
 			c.log.Error("invalid desired state payload from server", slog.Any("error", err))
 			return
 		}
+		isForce := env.Type == protocol.MsgServerForceSync
+		for {
+			curMax := c.maxDesiredRev.Load()
+			if !isForce && desired.Revision > 0 && desired.Revision < curMax {
+				return
+			}
+			if desired.Revision <= curMax || c.maxDesiredRev.CompareAndSwap(curMax, desired.Revision) {
+				break
+			}
+		}
 		if err := c.stateStore.SaveDesiredState(&desired); err != nil {
 			c.log.Warn("save encrypted desired state snapshot warning", slog.Any("error", err))
 		}
-		isForce := env.Type == protocol.MsgServerForceSync
 		c.reconciler.Schedule(&desired, isForce)
 
 	case protocol.MsgServerPing:
@@ -366,7 +401,9 @@ func (c *Client) flushBufferedTraffic() {
 	if sendErr := ac.send(env); sendErr != nil {
 		c.stateStore.RequeueFailedBatch(batch)
 		ac.close()
+		return
 	}
+	c.stateStore.ClearPersistedTrafficFile()
 }
 
 func (c *Client) trySendEnvelope(env protocol.StreamEnvelope) error {

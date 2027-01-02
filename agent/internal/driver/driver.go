@@ -16,9 +16,11 @@ type PeerRuntimeMetrics struct {
 	TxBytes         int64
 	LastEndpoint    string
 	LastHandshakeAt *time.Time
-	// CreatedInSession indicates this interface was newly provisioned during the current Agent process lifetime,
+	// CreatedInSession indicates this peer/interface was newly provisioned during the current Agent process lifetime,
 	// allowing the delta collector to count from byte 0 rather than treating existing counters as pre-boot history.
 	CreatedInSession bool
+	// InstanceEpoch identifies a specific interface/relay lifecycle generation so counter resets across restarts never lose bytes.
+	InstanceEpoch uint64
 }
 
 // NetworkDriver defines the unified data-plane contract implemented by WireGuard (and future Headscale/ZeroTier drivers).
@@ -85,7 +87,9 @@ func (r *Registry) Get(dt protocol.DriverType) (NetworkDriver, error) {
 func (r *Registry) RuntimeCapabilities() protocol.NodeRuntimeCapabilities {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.runtimeCaps
+	cp := r.runtimeCaps
+	cp.SupportedDrivers = append([]protocol.DriverType(nil), r.runtimeCaps.SupportedDrivers...)
+	return cp
 }
 
 func (r *Registry) CloseAll() {

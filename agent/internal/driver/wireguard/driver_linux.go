@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,7 +26,7 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
-const AgentVersion = "0.1.6"
+var nextWGIfaceEpoch atomic.Uint64
 
 // Driver implements driver.NetworkDriver on Linux using wgctrl Netlink (with in-process wireguard-go fallback),
 // dual-strategy Linux `tc` (HTB+IFB or Ingress Policing), and atomic `nftables` transactions.
@@ -39,6 +40,8 @@ type Driver struct {
 
 	sessionMu        sync.RWMutex
 	createdInSession map[string]bool
+	ifaceEpoch       map[string]uint64
+	addedPeers       map[string]map[string]bool // ifaceName -> pubKeyB64 -> added in this process session
 }
 
 func NewDriver(preferUserspace bool, dryRun bool, log *slog.Logger) (*Driver, protocol.NodeRuntimeCapabilities, error) {
@@ -62,6 +65,8 @@ func NewDriver(preferUserspace bool, dryRun bool, log *slog.Logger) (*Driver, pr
 		runtimeCaps:      caps,
 		log:              drvLog,
 		createdInSession: make(map[string]bool),
+		ifaceEpoch:       make(map[string]uint64),
+		addedPeers:       make(map[string]map[string]bool),
 	}
 	return d, caps, nil
 }
@@ -86,53 +91,72 @@ func (d *Driver) InterfaceHealthy(_ context.Context, ifaceName string) bool {
 }
 
 func (d *Driver) ReconcileNetwork(ctx context.Context, spec *protocol.DesiredNetworkSpec) error {
+	if err := ValidateInterfaceName(spec.InterfaceName); err != nil {
+		return err
+	}
 	if d.dryRun {
 		_, err := BuildNftablesTransaction(spec)
 		return err
 	}
 
-	// 1. Ensure WireGuard virtual interface (Kernel Netlink primary -> in-process wireguard-go fallback)
-	link, newlyCreated, err := d.ensureWireGuardInterface(spec.InterfaceName, spec.MTU)
-	if err != nil {
-		return err
-	}
-	if newlyCreated {
-		d.sessionMu.Lock()
-		d.createdInSession[spec.InterfaceName] = true
-		d.sessionMu.Unlock()
-	}
-
-	// 2. Sync MTU, Gateway IPv4/IPv6 addresses, and bring link UP
-	if err := d.syncLinkAddressesAndUp(link, spec); err != nil {
-		return err
+	requiresFirewall := strings.EqualFold(spec.IsolationMode, "isolated") || len(spec.FirewallRules) > 0
+	if !d.runtimeCaps.NftablesReady {
+		if requiresFirewall {
+			return fmt.Errorf("nftables is unavailable in container/host kernel, refusing to activate isolated/firewalled network %s fail-open", spec.InterfaceName)
+		}
+		d.log.Warn("nftables unavailable; proceeding with standard mesh WireGuard interface without kernel nftables rules",
+			slog.String("iface", spec.InterfaceName),
+		)
 	}
 
-	// 3. Zero-disruption diff sync of WireGuard private key, listen port, and peers via wgctrl
-	if err := d.syncWireGuardPeersDiff(spec); err != nil {
-		return err
-	}
-
-	// 4. Sync kernel routing table entries for Subnet Routes on this interface
-	if err := d.syncKernelRoutes(link, spec.Routes); err != nil {
-		return err
-	}
-
-	// 5. Reconcile per-peer Upload & Download bandwidth shaping via Linux `tc`
-	if err := d.syncTrafficControlQoS(ctx, spec.InterfaceName, spec.Peers); err != nil {
-		return err
-	}
-
-	// 6. Atomically apply isolated nftables forward/NAT/firewall table
+	// 1. Atomically apply isolated nftables forward/NAT/firewall table FIRST (iifname/oifname match by name before link UP)
 	if d.runtimeCaps.NftablesReady {
 		if err := d.applyNftablesAtomic(ctx, spec); err != nil {
 			return err
 		}
 	}
 
+	// 2. Ensure WireGuard virtual interface (Kernel Netlink primary -> in-process wireguard-go fallback)
+	link, newlyCreated, err := d.ensureWireGuardInterface(spec.InterfaceName, spec.MTU)
+	if err != nil {
+		return err
+	}
+	d.sessionMu.Lock()
+	if newlyCreated {
+		d.createdInSession[spec.InterfaceName] = true
+		d.ifaceEpoch[spec.InterfaceName] = nextWGIfaceEpoch.Add(1)
+	} else if d.ifaceEpoch[spec.InterfaceName] == 0 {
+		d.ifaceEpoch[spec.InterfaceName] = nextWGIfaceEpoch.Add(1)
+	}
+	d.sessionMu.Unlock()
+
+	// 3. Sync MTU, Gateway IPv4/IPv6 addresses, and bring link UP
+	if err := d.syncLinkAddressesAndUp(link, spec); err != nil {
+		return err
+	}
+
+	// 4. Zero-disruption diff sync of WireGuard private key, listen port, and peers via wgctrl
+	if err := d.syncWireGuardPeersDiff(spec); err != nil {
+		return err
+	}
+
+	// 5. Sync kernel routing table entries for Subnet Routes on this interface
+	if err := d.syncKernelRoutes(link, spec.Routes); err != nil {
+		return err
+	}
+
+	// 6. Reconcile per-peer Upload & Download bandwidth shaping via Linux `tc`
+	if err := d.syncTrafficControlQoS(ctx, spec.InterfaceName, spec.Peers); err != nil {
+		return err
+	}
+
 	return nil
 }
 
 func (d *Driver) TeardownNetwork(ctx context.Context, ifaceName string) error {
+	if err := ValidateInterfaceName(ifaceName); err != nil {
+		return err
+	}
 	if d.dryRun {
 		return nil
 	}
@@ -160,6 +184,8 @@ func (d *Driver) TeardownNetwork(ctx context.Context, ifaceName string) error {
 
 	d.sessionMu.Lock()
 	delete(d.createdInSession, ifaceName)
+	delete(d.ifaceEpoch, ifaceName)
+	delete(d.addedPeers, ifaceName)
 	d.sessionMu.Unlock()
 	return nil
 }
@@ -175,6 +201,8 @@ func (d *Driver) CollectMetrics(_ context.Context, ifaceName string) (map[string
 
 	d.sessionMu.RLock()
 	createdHere := d.createdInSession[ifaceName]
+	epoch := d.ifaceEpoch[ifaceName]
+	peerAddedMap := d.addedPeers[ifaceName]
 	d.sessionMu.RUnlock()
 
 	out := make(map[string]driver.PeerRuntimeMetrics, len(dev.Peers))
@@ -195,7 +223,8 @@ func (d *Driver) CollectMetrics(_ context.Context, ifaceName string) (map[string
 			TxBytes:          p.TransmitBytes,
 			LastEndpoint:     epStr,
 			LastHandshakeAt:  hsPtr,
-			CreatedInSession: createdHere,
+			CreatedInSession: createdHere || (peerAddedMap != nil && peerAddedMap[pub]),
+			InstanceEpoch:    epoch,
 		}
 	}
 	return out, nil
@@ -282,7 +311,8 @@ func (d *Driver) syncLinkAddressesAndUp(link netlink.Link, spec *protocol.Desire
 		}
 	}
 
-	// Optional Dual-Stack IPv6 Gateway Address (<prefix>::1/<bits>)
+	// Optional Dual-Stack IPv6 Gateway Address (<prefix>::1/<bits>) — also clean up stale global IPv6 addrs
+	var desiredAddr6 *netlink.Addr
 	if trimmedV6 := strings.TrimSpace(spec.CIDRv6); trimmedV6 != "" {
 		if p6, p6Err := netip.ParsePrefix(trimmedV6); p6Err == nil && p6.Addr().Is6() {
 			masked6 := p6.Masked()
@@ -290,8 +320,24 @@ func (d *Driver) syncLinkAddressesAndUp(link netlink.Link, spec *protocol.Desire
 			b16[15] |= 1
 			gw6Str := fmt.Sprintf("%s/%d", netip.AddrFrom16(b16).String(), masked6.Bits())
 			if addr6, a6Err := netlink.ParseAddr(gw6Str); a6Err == nil {
-				_ = netlink.AddrReplace(link, addr6)
+				desiredAddr6 = addr6
 			}
+		}
+	}
+	if existingV6, v6Err := netlink.AddrList(link, syscall.AF_INET6); v6Err == nil {
+		hasV6 := false
+		for _, a6 := range existingV6 {
+			if a6.IP != nil && a6.IP.IsLinkLocalUnicast() {
+				continue
+			}
+			if desiredAddr6 != nil && a6.IPNet != nil && desiredAddr6.IPNet != nil && a6.IPNet.String() == desiredAddr6.IPNet.String() {
+				hasV6 = true
+			} else {
+				_ = netlink.AddrDel(link, &a6)
+			}
+		}
+		if desiredAddr6 != nil && !hasV6 {
+			_ = netlink.AddrReplace(link, desiredAddr6)
 		}
 	}
 
@@ -364,6 +410,13 @@ func (d *Driver) syncWireGuardPeersDiff(spec *protocol.DesiredNetworkSpec) error
 			if peerMatchesKernel(existing, desiredPSK, hasPSK, allowedNets, keepalive) {
 				continue // Untouched peer — leave active handshake completely undisturbed!
 			}
+		} else {
+			d.sessionMu.Lock()
+			if d.addedPeers[spec.InterfaceName] == nil {
+				d.addedPeers[spec.InterfaceName] = make(map[string]bool)
+			}
+			d.addedPeers[spec.InterfaceName][pubStr] = true
+			d.sessionMu.Unlock()
 		}
 
 		pc := wgtypes.PeerConfig{
@@ -503,9 +556,14 @@ func (d *Driver) syncTrafficControlQoS(ctx context.Context, ifaceName string, pe
 		}
 		// Graceful runtime fallback to ingress policing if IFB failed inside restricted container namespace
 		d.log.Warn("IFB shaping failed at runtime, falling back to tc ingress policing", slog.String("iface", ifaceName))
+		if ifbLink, err := netlink.LinkByName(ifbName); err == nil && ifbLink != nil {
+			_ = netlink.LinkDel(ifbLink)
+		}
 		_ = clearRootAndIngressQdiscs(ctx, ifaceName)
 		if egressBatch := BuildEgressTCBatch(ifaceName, peers); egressBatch != "" {
-			_ = runStdinCommand(ctx, "tc", []string{"-batch", "-"}, egressBatch)
+			if err := runStdinCommand(ctx, "tc", []string{"-batch", "-"}, egressBatch); err != nil {
+				return fmt.Errorf("re-apply egress tc batch on %s: %w", ifaceName, err)
+			}
 		}
 	}
 
@@ -562,7 +620,7 @@ func runStdinCommand(ctx context.Context, bin string, args []string, stdinText s
 
 func probeLinuxCapabilities(preferUserspace bool, dryRun bool) protocol.NodeRuntimeCapabilities {
 	caps := protocol.NodeRuntimeCapabilities{
-		AgentVersion:     AgentVersion,
+		AgentVersion:     protocol.BuildVersion,
 		OS:               runtime.GOOS,
 		Arch:             runtime.GOARCH,
 		KernelRelease:    readKernelRelease(),

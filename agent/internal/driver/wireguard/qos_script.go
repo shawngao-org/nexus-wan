@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/nexuswan/nexuswan/packages/go-pkg/ipam"
 	"github.com/nexuswan/nexuswan/packages/go-pkg/protocol"
 )
 
@@ -31,9 +32,17 @@ func IFBDeviceName(ifaceName string) string {
 
 // BuildEgressTCBatch generates `tc -batch -` commands shaping packets leaving `iface` toward peers (Client Download).
 func BuildEgressTCBatch(iface string, peers []protocol.DesiredPeerSpec) string {
+	if ValidateInterfaceName(iface) != nil {
+		return ""
+	}
+	seenMinors := make(map[int]struct{}, len(peers))
 	var throttled []protocol.DesiredPeerSpec
 	for _, p := range peers {
 		if p.EffectiveRateDnKbps > 0 && isValidIPv4(p.AssignedIPv4) && isSafeMinor(p.TCClassMinor) {
+			if _, dup := seenMinors[p.TCClassMinor]; dup {
+				continue
+			}
+			seenMinors[p.TCClassMinor] = struct{}{}
 			throttled = append(throttled, p)
 		}
 	}
@@ -60,9 +69,17 @@ func BuildEgressTCBatch(iface string, peers []protocol.DesiredPeerSpec) string {
 
 // BuildIngressIFBTCBatch shapes packets arriving on `iface` from peers (Client Upload) via IFB mirred redirection + HTB.
 func BuildIngressIFBTCBatch(iface string, ifbDev string, peers []protocol.DesiredPeerSpec) (ifaceScript string, ifbScript string) {
+	if ValidateInterfaceName(iface) != nil || ValidateInterfaceName(ifbDev) != nil {
+		return "", ""
+	}
+	seenMinors := make(map[int]struct{}, len(peers))
 	var throttled []protocol.DesiredPeerSpec
 	for _, p := range peers {
 		if p.EffectiveRateUpKbps > 0 && isValidIPv4(p.AssignedIPv4) && isSafeMinor(p.TCClassMinor) {
+			if _, dup := seenMinors[p.TCClassMinor]; dup {
+				continue
+			}
+			seenMinors[p.TCClassMinor] = struct{}{}
 			throttled = append(throttled, p)
 		}
 	}
@@ -93,6 +110,9 @@ func BuildIngressIFBTCBatch(iface string, ifbDev string, peers []protocol.Desire
 
 // BuildIngressPoliceTCBatch provides fallback upload policing when the container host kernel lacks the `ifb` module.
 func BuildIngressPoliceTCBatch(iface string, peers []protocol.DesiredPeerSpec) string {
+	if ValidateInterfaceName(iface) != nil {
+		return ""
+	}
 	var throttled []protocol.DesiredPeerSpec
 	for _, p := range peers {
 		if p.EffectiveRateUpKbps > 0 && isValidIPv4(p.AssignedIPv4) {
@@ -123,5 +143,5 @@ func isValidIPv4(ip string) bool {
 }
 
 func isSafeMinor(minor int) bool {
-	return minor >= 10 && minor <= 65530
+	return minor >= ipam.MinTCClassMinor && minor <= ipam.MaxTCClassMinor
 }

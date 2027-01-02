@@ -15,6 +15,7 @@ import (
 type peerCounterBaseline struct {
 	lastRawRx       int64
 	lastRawTx       int64
+	instanceEpoch   uint64
 	lastHandshakeAt time.Time
 	lastSampleAt    time.Time
 }
@@ -97,14 +98,15 @@ func (c *TrafficCollector) CollectDeltas(ctx context.Context) []protocol.PeerTra
 					handshakeUpdated = true
 				}
 			} else {
-				if m.RxBytes >= prev.lastRawRx {
+				epochChanged := m.InstanceEpoch != 0 && prev.instanceEpoch != 0 && m.InstanceEpoch != prev.instanceEpoch
+				if !epochChanged && m.RxBytes >= prev.lastRawRx {
 					rxDelta = m.RxBytes - prev.lastRawRx
 				} else {
-					// Kernel counter reset after peer/interface recreation
+					// Kernel or DERP relay counter reset after peer/interface recreation
 					rxDelta = m.RxBytes
 				}
 
-				if m.TxBytes >= prev.lastRawTx {
+				if !epochChanged && m.TxBytes >= prev.lastRawTx {
 					txDelta = m.TxBytes - prev.lastRawTx
 				} else {
 					txDelta = m.TxBytes
@@ -131,6 +133,7 @@ func (c *TrafficCollector) CollectDeltas(ctx context.Context) []protocol.PeerTra
 			c.baselines[peerSpec.PeerID] = peerCounterBaseline{
 				lastRawRx:       m.RxBytes,
 				lastRawTx:       m.TxBytes,
+				instanceEpoch:   m.InstanceEpoch,
 				lastHandshakeAt: hsVal,
 				lastSampleAt:    now,
 			}

@@ -37,6 +37,7 @@ func NewStore(dir string, nodeToken string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create agent state directory %s: %w", dir, err)
 	}
+	_ = os.Chmod(dir, 0o700)
 	vault, err := crypto.NewVault(nodeToken)
 	if err != nil {
 		return nil, fmt.Errorf("init local snapshot vault: %w", err)
@@ -46,7 +47,10 @@ func NewStore(dir string, nodeToken string) (*Store, error) {
 		vault:          vault,
 		pendingTraffic: make(map[string]protocol.PeerTrafficDelta),
 	}
-	_ = s.loadPersistedTraffic()
+	if err := s.loadPersistedTraffic(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		// Corrupted or stale pending_traffic.enc should not block agent boot
+		_ = os.Remove(filepath.Join(dir, pendingTrafficFilename))
+	}
 	return s, nil
 }
 
@@ -170,6 +174,16 @@ func (s *Store) PersistPendingTraffic() error {
 	return s.writeEncryptedFileAtomic(targetPath, aadPendingTraffic, rawJSON)
 }
 
+// ClearPersistedTrafficFile removes pending_traffic.enc once buffered deltas have been delivered to Control Plane.
+func (s *Store) ClearPersistedTrafficFile() {
+	s.trafficMu.Lock()
+	empty := len(s.pendingTraffic) == 0
+	s.trafficMu.Unlock()
+	if empty {
+		_ = os.Remove(filepath.Join(s.dir, pendingTrafficFilename))
+	}
+}
+
 func (s *Store) loadPersistedTraffic() error {
 	targetPath := filepath.Join(s.dir, pendingTrafficFilename)
 	plain, err := s.readEncryptedFile(targetPath, aadPendingTraffic)
@@ -181,7 +195,6 @@ func (s *Store) loadPersistedTraffic() error {
 		return err
 	}
 	s.BufferTrafficDeltas(items)
-	_ = os.Remove(targetPath)
 	return nil
 }
 
@@ -191,7 +204,17 @@ func (s *Store) writeEncryptedFileAtomic(destPath string, aad string, plaintext 
 		return err
 	}
 	tmpPath := destPath + ".tmp"
-	if err := os.WriteFile(tmpPath, []byte(ciphertext), 0o600); err != nil {
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_ = f.Chmod(0o600)
+	if _, err := f.Write([]byte(ciphertext)); err != nil {
+		_ = f.Close()
+		return err
+	}
+	_ = f.Sync()
+	if err := f.Close(); err != nil {
 		return err
 	}
 	return os.Rename(tmpPath, destPath)

@@ -11,7 +11,17 @@ import (
 	"github.com/nexuswan/nexuswan/packages/go-pkg/protocol"
 )
 
-var safeIdentifierRe = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
+var validLinuxIfaceRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]{0,14}$`)
+
+// ValidateInterfaceName enforces a strict Linux IFNAMSIZ-compliant alphanumeric identifier
+// to prevent command/script/path injection into nftables, tc -batch, and WireGuard UAPI sockets.
+func ValidateInterfaceName(iface string) error {
+	trimmed := strings.TrimSpace(iface)
+	if !validLinuxIfaceRe.MatchString(trimmed) {
+		return fmt.Errorf("unsafe or invalid Linux interface name: %q", iface)
+	}
+	return nil
+}
 
 func nftTableName(ifaceName string) string {
 	sanitized := strings.Map(func(r rune) rune {
@@ -27,10 +37,10 @@ func nftTableName(ifaceName string) string {
 // isolating each virtual network in its own `table inet nexuswan_<iface>` namespace.
 func BuildNftablesTransaction(spec *protocol.DesiredNetworkSpec) (string, error) {
 	iface := strings.TrimSpace(spec.InterfaceName)
-	table := nftTableName(iface)
-	if !safeIdentifierRe.MatchString(table) {
-		return "", fmt.Errorf("unsafe interface name for nftables: %q", iface)
+	if err := ValidateInterfaceName(iface); err != nil {
+		return "", err
 	}
+	table := nftTableName(iface)
 	netPrefix, err := netip.ParsePrefix(strings.TrimSpace(spec.CIDRv4))
 	if err != nil {
 		return "", fmt.Errorf("invalid network CIDR %q: %w", spec.CIDRv4, err)
@@ -47,10 +57,36 @@ func BuildNftablesTransaction(spec *protocol.DesiredNetworkSpec) (string, error)
 	b.WriteString("    type filter hook forward priority filter; policy accept;\n")
 	// Never interfere with unrelated host or container interfaces
 	fmt.Fprintf(&b, "    iifname != %q oifname != %q accept\n", iface, iface)
+	// Custom firewall & tc QoS policies are IPv4-scoped; block unpoliced IPv6 forwarding on this interface
+	fmt.Fprintf(&b, "    meta nfproto ipv6 drop\n")
 	b.WriteString("    ct state established,related accept\n")
 	b.WriteString("    ct state invalid drop\n")
 
-	// Custom data-plane firewall rules sorted by ascending priority
+	// Collect direct gateway LAN routes (ViaPeerID == "") before blocking unsolicited external ingress
+	var directGatewayRouteCIDRs []string
+	for _, rt := range spec.Routes {
+		rtPrefix, parseErr := netip.ParsePrefix(strings.TrimSpace(rt.DestinationCIDR))
+		if parseErr != nil || !rtPrefix.Addr().Is4() {
+			continue
+		}
+		if rt.ViaPeerID == "" {
+			cidrStr := rtPrefix.Masked().String()
+			directGatewayRouteCIDRs = append(directGatewayRouteCIDRs, cidrStr)
+		}
+	}
+
+	// Permit authorized direct gateway LAN subnets (`ViaPeerID == ""`) to initiate connections into non-isolated mesh peers
+	if len(directGatewayRouteCIDRs) > 0 && !strings.EqualFold(spec.IsolationMode, "isolated") {
+		fmt.Fprintf(&b, "    iifname != %q oifname %q ip saddr { %s } ip daddr %s accept\n",
+			iface, iface, strings.Join(directGatewayRouteCIDRs, ", "), netPrefix.Masked().String())
+	}
+
+	// Block unsolicited external/cross-tenant packets attempting to enter this virtual network from other NICs
+	// BEFORE evaluating custom allow rules (preventing `SrcSelector: all` from breaking multi-tenant isolation).
+	fmt.Fprintf(&b, "    iifname != %q oifname %q drop\n", iface, iface)
+
+	// Custom data-plane firewall rules sorted by ascending priority (strictly scoped to packets originating on `iface`
+	// and fail-closed on malformed rules)
 	sortedRules := make([]protocol.DesiredFirewallRuleSpec, len(spec.FirewallRules))
 	copy(sortedRules, spec.FirewallRules)
 	sort.SliceStable(sortedRules, func(i, j int) bool {
@@ -58,15 +94,14 @@ func BuildNftablesTransaction(spec *protocol.DesiredNetworkSpec) (string, error)
 	})
 
 	for _, rule := range sortedRules {
-		line, ruleErr := formatNftFirewallRule(iface, rule)
+		line, ruleErr := formatNftFirewallRule(iface, spec.EnableNATExit, spec.Routes, rule)
 		if ruleErr != nil {
-			continue
+			return "", fmt.Errorf("compile firewall rule %s failed: %w", rule.RuleID, ruleErr)
 		}
 		fmt.Fprintf(&b, "    %s\n", line)
 	}
 
 	// Explicitly authorized Subnet Routes (placed BEFORE isolation drop so isolated peers can still access shared LAN gateways)
-	var directGatewayRouteCIDRs []string
 	for _, rt := range spec.Routes {
 		rtPrefix, parseErr := netip.ParsePrefix(strings.TrimSpace(rt.DestinationCIDR))
 		if parseErr != nil || !rtPrefix.Addr().Is4() {
@@ -74,16 +109,10 @@ func BuildNftablesTransaction(spec *protocol.DesiredNetworkSpec) (string, error)
 		}
 		cidrStr := rtPrefix.Masked().String()
 		fmt.Fprintf(&b, "    iifname %q ip daddr %s accept\n", iface, cidrStr)
-		if rt.ViaPeerID == "" {
-			directGatewayRouteCIDRs = append(directGatewayRouteCIDRs, cidrStr)
-			fmt.Fprintf(&b, "    oifname %q ip saddr %s accept\n", iface, cidrStr)
-		} else {
+		if rt.ViaPeerID != "" {
 			fmt.Fprintf(&b, "    iifname %q oifname %q ip saddr %s accept\n", iface, iface, cidrStr)
 		}
 	}
-
-	// Block unsolicited external packets attempting to route directly into the private virtual subnet from public NICs
-	fmt.Fprintf(&b, "    iifname != %q oifname %q drop\n", iface, iface)
 
 	// Intra-network Peer-to-Peer Topology Policy (mesh vs isolated)
 	if strings.EqualFold(spec.IsolationMode, "isolated") {
@@ -122,9 +151,15 @@ func BuildNftablesDeleteScript(ifaceName string) string {
 	return fmt.Sprintf("add table inet %s\ndelete table inet %s\n", table, table)
 }
 
-func formatNftFirewallRule(_ string, rule protocol.DesiredFirewallRuleSpec) (string, error) {
+func formatNftFirewallRule(
+	iface string,
+	enableNATExit bool,
+	routes []protocol.DesiredRouteSpec,
+	rule protocol.DesiredFirewallRuleSpec,
+) (string, error) {
+	isAllow := strings.EqualFold(rule.Action, "allow")
 	verdict := "drop"
-	if strings.EqualFold(rule.Action, "allow") {
+	if isAllow {
 		verdict = "accept"
 	}
 
@@ -142,7 +177,19 @@ func formatNftFirewallRule(_ string, rule protocol.DesiredFirewallRuleSpec) (str
 		return "", err
 	}
 
-	var parts []string
+	parts := []string{fmt.Sprintf("iifname %q", iface)}
+	// When EnableNATExit is disabled and there are no direct gateway LAN routes, custom ALLOW rules must only
+	// permit intra-network forwarding (`oifname == iface`) so `DstSelector: all` never leaks out to the host NIC!
+	hasDirectGatewayRoute := false
+	for _, rt := range routes {
+		if rt.ViaPeerID == "" {
+			hasDirectGatewayRoute = true
+			break
+		}
+	}
+	if isAllow && !enableNATExit && !hasDirectGatewayRoute {
+		parts = append(parts, fmt.Sprintf("oifname %q", iface))
+	}
 	if srcExpr != "" {
 		parts = append(parts, srcExpr)
 	}

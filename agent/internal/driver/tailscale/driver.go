@@ -3,6 +3,7 @@ package tailscale
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -24,6 +25,7 @@ import (
 	"github.com/nexuswan/nexuswan/agent/internal/driver"
 	"github.com/nexuswan/nexuswan/packages/go-pkg/crypto"
 	"github.com/nexuswan/nexuswan/packages/go-pkg/protocol"
+	"github.com/nexuswan/nexuswan/packages/go-pkg/ratelimit"
 	"tailscale.com/derp"
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/net/stun"
@@ -31,6 +33,8 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/logger"
 )
+
+var nextRelayEpoch atomic.Uint64
 
 // peerTrafficCounter tracks monotonic DERP relay byte counters and last client frame activity for one peer.
 type peerTrafficCounter struct {
@@ -64,14 +68,17 @@ type relayInstance struct {
 	serverPrivateKey string
 	certPEM          string
 	keyPEM           string
+	epoch            uint64
+	createdAt        time.Time
 
-	derpSrv  *derpserver.Server
-	httpSrv  *http.Server
-	tcpLn    net.Listener
-	udpConn  net.PacketConn
-	healthy  atomic.Bool
-	stopOnce sync.Once
-	stopCh   chan struct{}
+	derpSrv     *derpserver.Server
+	httpSrv     *http.Server
+	tcpLn       net.Listener
+	udpConn     net.PacketConn
+	stunLimiter *ratelimit.Limiter
+	healthy     atomic.Bool
+	stopOnce    sync.Once
+	stopCh      chan struct{}
 
 	mu           sync.RWMutex
 	allowedPeers map[string]struct{}            // 44-char base64 NodePublic -> allowed
@@ -86,20 +93,49 @@ func (inst *relayInstance) isPeerAllowed(pubKeyB64 string) bool {
 	return ok
 }
 
-func (inst *relayInstance) getOrCreateStats(pubKeyB64 string) *peerTrafficCounter {
+func (inst *relayInstance) getStatsIfAllowed(pubKeyB64 string) *peerTrafficCounter {
 	inst.mu.RLock()
-	st, ok := inst.peerStats[pubKeyB64]
+	_, allowed := inst.allowedPeers[pubKeyB64]
+	st := inst.peerStats[pubKeyB64]
 	inst.mu.RUnlock()
-	if ok {
+	if !allowed {
+		return nil
+	}
+	if st != nil {
 		return st
 	}
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
-	if st, ok = inst.peerStats[pubKeyB64]; ok {
+	if _, stillAllowed := inst.allowedPeers[pubKeyB64]; !stillAllowed {
+		return nil
+	}
+	if st = inst.peerStats[pubKeyB64]; st != nil {
 		return st
 	}
 	st = &peerTrafficCounter{}
 	inst.peerStats[pubKeyB64] = st
+	return st
+}
+
+// promoteVerifiedClientConn binds traffic accounting ONLY after derpserver has completed
+// NaCl crypto_box client-key verification and invoked /admit/<secret>/<iface>.
+func (inst *relayInstance) promoteVerifiedClientConn(pubKeyB64 string) *peerTrafficCounter {
+	st := inst.getStatsIfAllowed(pubKeyB64)
+	if st == nil {
+		return nil
+	}
+	var matched []*meteredDerpConn
+	inst.mu.RLock()
+	for conn := range inst.activeConns {
+		if conn.statsPtr.Load() == nil && conn.CandidatePublicKey() == pubKeyB64 {
+			matched = append(matched, conn)
+		}
+	}
+	inst.mu.RUnlock()
+
+	for _, conn := range matched {
+		conn.activateVerifiedStats(pubKeyB64, st)
+	}
 	return st
 }
 
@@ -185,12 +221,14 @@ type meteredDerpConn struct {
 	inst       *relayInstance
 	remoteAddr string
 
-	hdrMu       sync.Mutex
-	hdrBuf      [37]byte
-	hdrCaptured int
-	identified  bool
+	hdrMu          sync.Mutex
+	hdrBuf         [37]byte
+	hdrCaptured    int
+	identified     bool
+	candidatePub   string
+	preAuthRxBytes int64
 
-	pubKeyVal atomic.Value // string (44-char base64)
+	pubKeyVal atomic.Value // string (44-char base64, set ONLY after NaCl box + /admit/ verification)
 	statsPtr  atomic.Pointer[peerTrafficCounter]
 }
 
@@ -211,6 +249,29 @@ func (c *meteredDerpConn) PeerPublicKey() string {
 	return ""
 }
 
+func (c *meteredDerpConn) CandidatePublicKey() string {
+	c.hdrMu.Lock()
+	pub := c.candidatePub
+	c.hdrMu.Unlock()
+	return pub
+}
+
+func (c *meteredDerpConn) activateVerifiedStats(pubB64 string, st *peerTrafficCounter) {
+	c.hdrMu.Lock()
+	pendingRx := c.preAuthRxBytes
+	c.preAuthRxBytes = 0
+	c.hdrMu.Unlock()
+
+	c.pubKeyVal.Store(pubB64)
+	if c.statsPtr.CompareAndSwap(nil, st) {
+		st.setEndpoint(c.remoteAddr)
+		if pendingRx > 0 {
+			st.rxBytes.Add(pendingRx)
+		}
+		st.lastActiveUnixNano.Store(time.Now().UTC().UnixNano())
+	}
+}
+
 func (c *meteredDerpConn) observeReadBytes(p []byte) {
 	if len(p) == 0 {
 		return
@@ -224,6 +285,9 @@ func (c *meteredDerpConn) observeReadBytes(p []byte) {
 	}
 
 	c.hdrMu.Lock()
+	if c.preAuthRxBytes < 65536 {
+		c.preAuthRxBytes += int64(len(p))
+	}
 	if !c.identified && c.hdrCaptured < len(c.hdrBuf) {
 		need := len(c.hdrBuf) - c.hdrCaptured
 		if need > len(p) {
@@ -234,15 +298,7 @@ func (c *meteredDerpConn) observeReadBytes(p []byte) {
 		if c.hdrCaptured == len(c.hdrBuf) {
 			c.identified = true
 			if c.hdrBuf[0] == byte(derp.FrameClientInfo) {
-				pubB64 := base64.StdEncoding.EncodeToString(c.hdrBuf[5:37])
-				c.pubKeyVal.Store(pubB64)
-				if c.inst.isPeerAllowed(pubB64) {
-					st := c.inst.getOrCreateStats(pubB64)
-					st.setEndpoint(c.remoteAddr)
-					st.rxBytes.Add(int64(len(p)))
-					st.lastActiveUnixNano.Store(nowNano)
-					c.statsPtr.Store(st)
-				}
+				c.candidatePub = base64.StdEncoding.EncodeToString(c.hdrBuf[5:37])
 			}
 		}
 	}
@@ -250,6 +306,10 @@ func (c *meteredDerpConn) observeReadBytes(p []byte) {
 }
 
 func (c *meteredDerpConn) Read(p []byte) (int, error) {
+	if c.statsPtr.Load() != nil {
+		// Prevent half-open NAT connections from lingering forever (DERP keepalive is 60s)
+		_ = c.Conn.SetReadDeadline(time.Now().Add(180 * time.Second))
+	}
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		c.observeReadBytes(p[:n])
@@ -282,6 +342,7 @@ type Driver struct {
 	admitLn      net.Listener
 	admitSrv     *http.Server
 	admitBaseURL string
+	admitSecret  string
 
 	mu        sync.RWMutex
 	instances map[string]*relayInstance // ifaceName -> relayInstance
@@ -289,10 +350,15 @@ type Driver struct {
 
 func NewDriver(dryRun bool, slogger *slog.Logger) (*Driver, error) {
 	drvLog := slogger.With(slog.String("driver", "tailscale-derp"))
+	admitTok, tokErr := crypto.GeneratePlainRandomToken("", 16)
+	if tokErr != nil {
+		return nil, fmt.Errorf("generate derp admission secret: %w", tokErr)
+	}
 	d := &Driver{
-		dryRun:    dryRun,
-		log:       drvLog,
-		instances: make(map[string]*relayInstance),
+		dryRun:      dryRun,
+		log:         drvLog,
+		admitSecret: admitTok,
+		instances:   make(map[string]*relayInstance),
 	}
 
 	if !dryRun {
@@ -356,6 +422,8 @@ func (d *Driver) ReconcileNetwork(_ context.Context, spec *protocol.DesiredNetwo
 				ifaceName:    spec.InterfaceName,
 				networkID:    spec.NetworkID,
 				listenPort:   spec.ListenPort,
+				epoch:        nextRelayEpoch.Add(1),
+				createdAt:    time.Now(),
 				stopCh:       make(chan struct{}),
 				allowedPeers: make(map[string]struct{}),
 				peerStats:    make(map[string]*peerTrafficCounter),
@@ -363,6 +431,8 @@ func (d *Driver) ReconcileNetwork(_ context.Context, spec *protocol.DesiredNetwo
 			}
 			inst.healthy.Store(true)
 			d.instances[spec.InterfaceName] = inst
+		} else {
+			inst.listenPort = spec.ListenPort
 		}
 		d.mu.Unlock()
 		inst.updateAllowedPeers(spec.Peers)
@@ -385,6 +455,7 @@ func (d *Driver) ReconcileNetwork(_ context.Context, spec *protocol.DesiredNetwo
 
 	if existing != nil &&
 		existing.healthy.Load() &&
+		time.Since(existing.createdAt) < 24*24*time.Hour &&
 		existing.listenPort == spec.ListenPort &&
 		existing.serverPrivateKey == spec.ServerPrivateKey &&
 		existing.certPEM == certPEM &&
@@ -424,7 +495,7 @@ func (d *Driver) ReconcileNetwork(_ context.Context, spec *protocol.DesiredNetwo
 		d.log.Debug(fmt.Sprintf(format, args...), slog.String("iface", spec.InterfaceName))
 	}
 	derpSrv := derpserver.New(derpPrivKey, derpLogf)
-	derpSrv.SetVerifyClientURL(d.admitBaseURL + "/admit/" + url.PathEscape(spec.InterfaceName))
+	derpSrv.SetVerifyClientURL(d.admitBaseURL + "/admit/" + d.admitSecret + "/" + url.PathEscape(spec.InterfaceName))
 	derpSrv.SetVerifyClientURLFailOpen(false)
 
 	inst := &relayInstance{
@@ -434,9 +505,12 @@ func (d *Driver) ReconcileNetwork(_ context.Context, spec *protocol.DesiredNetwo
 		serverPrivateKey: spec.ServerPrivateKey,
 		certPEM:          certPEM,
 		keyPEM:           keyPEM,
+		epoch:            nextRelayEpoch.Add(1),
+		createdAt:        time.Now(),
 		derpSrv:          derpSrv,
 		tcpLn:            tcpLn,
 		udpConn:          udpConn,
+		stunLimiter:      ratelimit.NewLimiter(30, 60, 5*time.Minute),
 		stopCh:           make(chan struct{}),
 		allowedPeers:     make(map[string]struct{}),
 		peerStats:        make(map[string]*peerTrafficCounter),
@@ -542,6 +616,7 @@ func (d *Driver) CollectMetrics(_ context.Context, ifaceName string) (map[string
 			LastEndpoint:     st.getEndpoint(),
 			LastHandshakeAt:  lastHS,
 			CreatedInSession: true,
+			InstanceEpoch:    inst.epoch,
 		}
 	}
 	inst.mu.RUnlock()
@@ -576,7 +651,18 @@ func (d *Driver) handleAdmitClient(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	rawIface := strings.TrimPrefix(r.URL.Path, "/admit/")
+	rest := strings.TrimPrefix(r.URL.Path, "/admit/")
+	slashIdx := strings.IndexByte(rest, '/')
+	if slashIdx <= 0 {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	gotSecret := rest[:slashIdx]
+	if subtle.ConstantTimeCompare([]byte(gotSecret), []byte(d.admitSecret)) != 1 {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	rawIface := rest[slashIdx+1:]
 	ifaceName, err := url.PathUnescape(rawIface)
 	if err != nil || ifaceName == "" {
 		http.Error(w, "invalid relay interface", http.StatusBadRequest)
@@ -614,9 +700,10 @@ func (d *Driver) handleAdmitClient(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if allowed {
-		st := inst.getOrCreateStats(pubB64)
-		if req.Source.IsValid() && st.getEndpoint() == "" {
-			st.setEndpoint(req.Source.String())
+		if st := inst.promoteVerifiedClientConn(pubB64); st != nil {
+			if req.Source.IsValid() && st.getEndpoint() == "" {
+				st.setEndpoint(req.Source.String())
+			}
 		}
 	}
 
@@ -637,7 +724,7 @@ func (d *Driver) buildDERPHTTPHandler(inst *relayInstance) http.Handler {
 		up := strings.ToLower(r.Header.Get("Upgrade"))
 
 		// Browser / strict HTTP proxy WebSocket transport speaking explicit "derp" subprotocol
-		if up == "websocket" && strings.Contains(r.Header.Get("Sec-Websocket-Protocol"), "derp") {
+		if up == "websocket" && hasWebSocketSubprotocol(r.Header, "derp") {
 			wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 				Subprotocols:    []string{"derp"},
 				OriginPatterns:  []string{"*"},
@@ -646,6 +733,7 @@ func (d *Driver) buildDERPHTTPHandler(inst *relayInstance) http.Handler {
 			if err != nil {
 				return
 			}
+			wsConn.SetReadLimit(1 << 20) // 1 MiB max DERP frame over WebSocket (prevents 32 KiB default truncation)
 			defer wsConn.Close(websocket.StatusInternalError, "closing")
 			if wsConn.Subprotocol() != "derp" {
 				_ = wsConn.Close(websocket.StatusPolicyViolation, "derp subprotocol required")
@@ -717,8 +805,19 @@ func (d *Driver) buildDERPHTTPHandler(inst *relayInstance) http.Handler {
 	return mux
 }
 
+func hasWebSocketSubprotocol(h http.Header, want string) bool {
+	for _, line := range h.Values("Sec-WebSocket-Protocol") {
+		for _, tok := range strings.Split(line, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (d *Driver) serveSTUNLoop(inst *relayInstance) {
-	var buf [64 << 10]byte
+	var buf [2048]byte
 	for {
 		n, addr, err := inst.udpConn.ReadFrom(buf[:])
 		if err != nil {
@@ -730,13 +829,13 @@ func (d *Driver) serveSTUNLoop(inst *relayInstance) {
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
-			inst.healthy.Store(false)
-			d.log.Warn("STUN UDP socket read error",
+			d.log.Debug("transient STUN UDP socket read warning; continuing",
 				slog.String("iface", inst.ifaceName),
 				slog.Int("port", inst.listenPort),
 				slog.Any("error", err),
 			)
-			return
+			time.Sleep(50 * time.Millisecond)
+			continue
 		}
 		pkt := buf[:n]
 		if !stun.Is(pkt) {
@@ -750,11 +849,15 @@ func (d *Driver) serveSTUNLoop(inst *relayInstance) {
 		if !ok {
 			continue
 		}
-		addrPort, ok := netip.AddrFromSlice(udpAddr.IP)
+		addrIP, ok := netip.AddrFromSlice(udpAddr.IP)
 		if !ok {
 			continue
 		}
-		resp := stun.Response(txID, netip.AddrPortFrom(addrPort.Unmap(), uint16(udpAddr.Port)))
+		unmapped := addrIP.Unmap()
+		if inst.stunLimiter != nil && !inst.stunLimiter.Allow(unmapped.String()) {
+			continue
+		}
+		resp := stun.Response(txID, netip.AddrPortFrom(unmapped, uint16(udpAddr.Port)))
 		_, _ = inst.udpConn.WriteTo(resp, addr)
 	}
 }

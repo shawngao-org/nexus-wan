@@ -13,12 +13,14 @@ import (
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/ipc"
 	"golang.zx2c4.com/wireguard/tun"
+	"github.com/vishvananda/netlink"
 )
 
 type userspaceInstance struct {
 	ifaceName string
 	tunDev    tun.Device
 	wgDev     *device.Device
+	uapiFile  *os.File
 	uapiLn    net.Listener
 }
 
@@ -26,6 +28,10 @@ func (u *userspaceInstance) close() {
 	if u.uapiLn != nil {
 		_ = u.uapiLn.Close()
 	}
+	if u.uapiFile != nil {
+		_ = u.uapiFile.Close()
+	}
+	_ = os.Remove("/var/run/wireguard/" + u.ifaceName + ".sock")
 	if u.wgDev != nil {
 		u.wgDev.Close()
 	}
@@ -57,15 +63,24 @@ func (m *userspaceManager) Has(ifaceName string) bool {
 }
 
 func (m *userspaceManager) Ensure(ifaceName string, mtu int) (created bool, err error) {
+	if err := ValidateInterfaceName(ifaceName); err != nil {
+		return false, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if _, exists := m.devices[ifaceName]; exists {
-		return false, nil
+	if existing, exists := m.devices[ifaceName]; exists {
+		if link, lErr := netlink.LinkByName(ifaceName); lErr == nil && link != nil {
+			return false, nil
+		}
+		// Interface was deleted externally; close stale userspace handle and recreate cleanly
+		existing.close()
+		delete(m.devices, ifaceName)
 	}
-	if err := os.MkdirAll("/var/run/wireguard", 0o755); err != nil {
+	if err := os.MkdirAll("/var/run/wireguard", 0o700); err != nil {
 		return false, fmt.Errorf("mkdir /var/run/wireguard: %w", err)
 	}
+	_ = os.Chmod("/var/run/wireguard", 0o700)
 
 	tunDev, err := tun.CreateTUN(ifaceName, mtu)
 	if err != nil {
@@ -109,6 +124,7 @@ func (m *userspaceManager) Ensure(ifaceName string, mtu int) (created bool, err 
 		ifaceName: ifaceName,
 		tunDev:    tunDev,
 		wgDev:     wgDev,
+		uapiFile:  uapiFile,
 		uapiLn:    uapiLn,
 	}
 	m.log.Info("started in-process wireguard-go userspace device", slog.String("iface", ifaceName))

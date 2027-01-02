@@ -83,6 +83,7 @@ func main() {
 	streamClient.Run(rootCtx)
 
 	log.Info("shutting down NexusWAN Edge Agent gracefully...")
+	rec.Wait()
 	streamClient.FlushBeforeShutdown()
 	log.Info("NexusWAN Edge Agent stopped cleanly")
 }

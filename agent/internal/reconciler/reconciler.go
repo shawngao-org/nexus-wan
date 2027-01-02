@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -76,10 +77,12 @@ type Reconciler struct {
 	mu         sync.RWMutex
 	managed    map[string]ManagedNetworkSnapshot // networkID -> snapshot
 	appliedRev atomic.Int64
+	maxSeenRev atomic.Int64
 
 	debounceMu sync.Mutex
 	pending    *pendingSyncJob
 	wakeCh     chan struct{}
+	workerWG   sync.WaitGroup
 }
 
 func NewReconciler(registry *driver.Registry, log *slog.Logger) *Reconciler {
@@ -97,7 +100,26 @@ func (r *Reconciler) Schedule(state *protocol.DesiredNodeState, force bool) {
 	if state == nil {
 		return
 	}
+	// Ignore out-of-order stale DesiredNodeState frames unless force-reconciling.
+	for {
+		curMax := r.maxSeenRev.Load()
+		if !force && state.Revision > 0 && state.Revision < curMax {
+			r.log.Warn("ignoring out-of-order stale desired state revision",
+				slog.Int64("incoming_rev", state.Revision),
+				slog.Int64("latest_rev", curMax),
+			)
+			return
+		}
+		if state.Revision <= curMax || r.maxSeenRev.CompareAndSwap(curMax, state.Revision) {
+			break
+		}
+	}
+
 	r.debounceMu.Lock()
+	if !force && r.pending != nil && r.pending.state != nil && state.Revision > 0 && state.Revision < r.pending.state.Revision {
+		r.debounceMu.Unlock()
+		return
+	}
 	if r.pending != nil && r.pending.force {
 		force = true
 	}
@@ -115,7 +137,9 @@ func (r *Reconciler) Schedule(state *protocol.DesiredNodeState, force bool) {
 
 // StartWorker runs both the 100ms debounced desired-state worker and the 45s drift self-healing loop.
 func (r *Reconciler) StartWorker(ctx context.Context, onAck func(protocol.AgentApplyAckPayload)) {
+	r.workerWG.Add(1)
 	go func() {
+		defer r.workerWG.Done()
 		healTicker := time.NewTicker(45 * time.Second)
 		defer healTicker.Stop()
 
@@ -150,6 +174,11 @@ func (r *Reconciler) StartWorker(ctx context.Context, onAck func(protocol.AgentA
 	}()
 }
 
+// Wait blocks until the background reconciler worker exits after ctx cancellation.
+func (r *Reconciler) Wait() {
+	r.workerWG.Wait()
+}
+
 // ApplyNow synchronously converges all networks in state and returns an execution acknowledgement.
 func (r *Reconciler) ApplyNow(ctx context.Context, state *protocol.DesiredNodeState, force bool) protocol.AgentApplyAckPayload {
 	var errs []string
@@ -171,9 +200,11 @@ func (r *Reconciler) ApplyNow(ctx context.Context, state *protocol.DesiredNodeSt
 		next, stillWanted := desiredByID[netID]
 		if !stillWanted || next.InterfaceName != prev.Spec.InterfaceName || next.DriverType != prev.Spec.DriverType {
 			unlock := r.keyedMu.Lock(netID)
+			teardownOK := true
 			if drv, err := r.registry.Get(prev.Spec.DriverType); err == nil {
 				if tdErr := drv.TeardownNetwork(ctx, prev.Spec.InterfaceName); tdErr != nil {
-					r.log.Error("teardown network failed",
+					teardownOK = false
+					r.log.Error("teardown network failed; retaining entry for retry",
 						slog.String("network_id", netID),
 						slog.String("iface", prev.Spec.InterfaceName),
 						slog.Any("error", tdErr),
@@ -184,7 +215,12 @@ func (r *Reconciler) ApplyNow(ctx context.Context, state *protocol.DesiredNodeSt
 				}
 			}
 			r.mu.Lock()
-			delete(r.managed, netID)
+			if teardownOK {
+				delete(r.managed, netID)
+			} else {
+				// Keep managed record with empty SpecHash so next reconcile/delete retries teardown
+				r.managed[netID] = ManagedNetworkSnapshot{Spec: prev.Spec, SpecHash: ""}
+			}
 			r.mu.Unlock()
 			unlock()
 		}
@@ -218,6 +254,13 @@ func (r *Reconciler) ApplyNow(ctx context.Context, state *protocol.DesiredNodeSt
 				slog.String("iface", spec.InterfaceName),
 				slog.Any("error", recErr),
 			)
+			// Record partial network with empty SpecHash so future deletion or self-heal cleans up kernel state
+			r.mu.Lock()
+			r.managed[spec.NetworkID] = ManagedNetworkSnapshot{
+				Spec:     spec,
+				SpecHash: "",
+			}
+			r.mu.Unlock()
 			errs = append(errs, fmt.Sprintf("%s (%s): %v", spec.Name, spec.InterfaceName, recErr))
 			unlock()
 			continue
@@ -298,7 +341,19 @@ func (r *Reconciler) Counts() (activeTunnels int, activePeers int, appliedRevisi
 }
 
 func computeSpecHash(spec *protocol.DesiredNetworkSpec) string {
-	b, _ := json.Marshal(spec)
+	cp := *spec
+	cp.Peers = append([]protocol.DesiredPeerSpec(nil), spec.Peers...)
+	sort.Slice(cp.Peers, func(i, j int) bool { return cp.Peers[i].PeerID < cp.Peers[j].PeerID })
+	cp.Routes = append([]protocol.DesiredRouteSpec(nil), spec.Routes...)
+	sort.Slice(cp.Routes, func(i, j int) bool { return cp.Routes[i].RouteID < cp.Routes[j].RouteID })
+	cp.FirewallRules = append([]protocol.DesiredFirewallRuleSpec(nil), spec.FirewallRules...)
+	sort.Slice(cp.FirewallRules, func(i, j int) bool {
+		if cp.FirewallRules[i].Priority != cp.FirewallRules[j].Priority {
+			return cp.FirewallRules[i].Priority < cp.FirewallRules[j].Priority
+		}
+		return cp.FirewallRules[i].RuleID < cp.FirewallRules[j].RuleID
+	})
+	b, _ := json.Marshal(cp)
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }

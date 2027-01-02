@@ -12,8 +12,6 @@ import (
 	"github.com/nexuswan/nexuswan/packages/go-pkg/protocol"
 )
 
-const AgentVersion = "0.1.6"
-
 // Driver provides a clean simulation adapter on non-Linux developer workstations (macOS / Windows)
 // while still validating nftables & tc batch script generation identically to production Linux.
 type Driver struct {
@@ -24,7 +22,7 @@ type Driver struct {
 
 func NewDriver(_ bool, _ bool, log *slog.Logger) (*Driver, protocol.NodeRuntimeCapabilities, error) {
 	caps := protocol.NodeRuntimeCapabilities{
-		AgentVersion:     AgentVersion,
+		AgentVersion:     protocol.BuildVersion,
 		OS:               runtime.GOOS,
 		Arch:             runtime.GOARCH,
 		KernelRelease:    runtime.GOOS + "-dev-simulator",
