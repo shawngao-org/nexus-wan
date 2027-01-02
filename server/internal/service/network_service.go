@@ -256,16 +256,40 @@ func (s *NetworkService) ListNetworks(ctx context.Context, subject rbac.Subject)
 	if err != nil {
 		return nil, apperr.Internal("查询网络列表失败", err)
 	}
-	views := make([]NetworkView, 0, len(nets))
+	visible := make([]*model.Network, 0, len(nets))
+	netIDs := make([]string, 0, len(nets))
 	for i := range nets {
 		net := &nets[i]
 		if !s.rbacEngine.Has(subject, "/networks/"+net.ID, rbac.PrivNetworkAudit) {
 			continue
 		}
-		v, err := s.buildNetworkView(ctx, subject, net)
-		if err == nil {
-			views = append(views, *v)
+		visible = append(visible, net)
+		netIDs = append(netIDs, net.ID)
+	}
+
+	type netPeerStats struct {
+		total  int
+		online int
+	}
+	statsByNet := make(map[string]netPeerStats, len(netIDs))
+	if len(netIDs) > 0 {
+		if lightPeers, pErr := s.peerRepo.ListAllLightForStats(ctx, netIDs); pErr == nil {
+			for i := range lightPeers {
+				p := &lightPeers[i]
+				st := statsByNet[p.NetworkID]
+				st.total++
+				if model.IsPeerOnline(p) {
+					st.online++
+				}
+				statsByNet[p.NetworkID] = st
+			}
 		}
+	}
+
+	views := make([]NetworkView, 0, len(visible))
+	for _, net := range visible {
+		st := statsByNet[net.ID]
+		views = append(views, *s.buildNetworkViewWithCounts(subject, net, st.total, st.online))
 	}
 	return views, nil
 }
@@ -509,8 +533,13 @@ func (s *NetworkService) DeleteNetwork(ctx context.Context, actor Actor, network
 		return apperr.NotFound("网络")
 	}
 	nodeID := net.NodeID
-	_ = s.rbacRepo.DeleteACLGrantsByPathPrefix(ctx, "/networks/"+networkID)
-	if err := s.networkRepo.DeleteCascade(ctx, networkID); err != nil {
+	err = s.store.WithinTx(ctx, func(txCtx context.Context) error {
+		if err := s.rbacRepo.DeleteACLGrantsByPathPrefix(txCtx, "/networks/"+networkID); err != nil {
+			return err
+		}
+		return s.networkRepo.DeleteCascade(txCtx, networkID)
+	})
+	if err != nil {
 		return apperr.Internal("销毁网络失败", err)
 	}
 	_ = s.authSvc.ReloadRBACEngine(ctx)
@@ -920,10 +949,17 @@ func (s *NetworkService) DeletePeer(ctx context.Context, actor Actor, peerID str
 		return apperr.Forbidden("无权删除该设备")
 	}
 
-	_ = s.rbacRepo.DeleteACLGrantsByPathPrefix(ctx, peerPath)
-	if err := s.peerRepo.Delete(ctx, peer.ID); err != nil {
+	err = s.store.WithinTx(ctx, func(txCtx context.Context) error {
+		if err := s.rbacRepo.DeleteACLGrantsByPathPrefix(txCtx, peerPath); err != nil {
+			return err
+		}
+		return s.peerRepo.Delete(txCtx, peer.ID)
+	})
+	if err != nil {
 		return apperr.Internal("删除设备失败", err)
 	}
+	s.sse.ClearPeerRate(peer.ID)
+	_ = s.authSvc.ReloadRBACEngine(ctx)
 	if net != nil {
 		s.agentHub.NotifyNodeConfigChanged(ctx, net.NodeID)
 	}
@@ -980,9 +1016,9 @@ func (s *NetworkService) CreateRoute(ctx context.Context, actor Actor, networkID
 		return nil, apperr.CapabilityUnsupported("route_management")
 	}
 
-	prefix, parseErr := netip.ParsePrefix(strings.TrimSpace(in.DestinationCIDR))
-	if parseErr != nil || !prefix.Addr().Is4() {
-		return nil, apperr.BadRequest("destination_cidr 必须为有效的 IPv4 网段（如 192.168.50.0/24）")
+	prefix, parseErr := ipam.ValidateRoutableSubnetCIDR(in.DestinationCIDR, net.CIDRv4)
+	if parseErr != nil {
+		return nil, parseErr
 	}
 
 	var viaID *string
@@ -1009,7 +1045,10 @@ func (s *NetworkService) CreateRoute(ctx context.Context, actor Actor, networkID
 	}
 	err = s.store.WithinTx(ctx, func(txCtx context.Context) error {
 		if err := s.networkRepo.CreateRoute(txCtx, rt); err != nil {
-			return apperr.Conflict("该目标网段的路由规则已存在")
+			if repo.IsUniqueViolation(err) {
+				return apperr.Conflict("该目标网段的路由规则已存在")
+			}
+			return apperr.Internal("创建子网路由失败", err)
 		}
 		return s.peerRepo.BumpNetworkConfigVersion(txCtx, networkID)
 	})
@@ -1032,6 +1071,13 @@ func (s *NetworkService) UpdateRoute(ctx context.Context, actor Actor, networkID
 		return nil, apperr.NotFound("子网路由")
 	}
 
+	if strings.TrimSpace(in.DestinationCIDR) != "" {
+		prefix, pErr := ipam.ValidateRoutableSubnetCIDR(in.DestinationCIDR, net.CIDRv4)
+		if pErr != nil {
+			return nil, pErr
+		}
+		rt.DestinationCIDR = prefix.String()
+	}
 	if in.Description != "" {
 		rt.Description = strings.TrimSpace(in.Description)
 	}
@@ -1131,6 +1177,23 @@ func (s *NetworkService) ReplaceFirewallRules(ctx context.Context, actor Actor, 
 		default:
 			return nil, apperr.BadRequest("防火墙协议必须为 all、tcp、udp 或 icmp")
 		}
+		srcSel := strings.TrimSpace(in.SrcSelector)
+		dstSel := strings.TrimSpace(in.DstSelector)
+		if err := validateFirewallSelector(srcSel); err != nil {
+			return nil, apperr.BadRequest(fmt.Sprintf("第 %d 条防火墙规则源匹配对象无效: %v", i+1, err))
+		}
+		if err := validateFirewallSelector(dstSel); err != nil {
+			return nil, apperr.BadRequest(fmt.Sprintf("第 %d 条防火墙规则目标匹配对象无效: %v", i+1, err))
+		}
+		portRange := strings.TrimSpace(in.PortRange)
+		if portRange != "" && portRange != "*" {
+			if proto == "all" || proto == "icmp" {
+				return nil, apperr.BadRequest(fmt.Sprintf("第 %d 条防火墙规则：协议为 %s 时不可填写端口范围 (请改为 tcp 或 udp)", i+1, proto))
+			}
+			if _, ok := parseFirewallPortSpan(portRange); !ok {
+				return nil, apperr.BadRequest(fmt.Sprintf("第 %d 条防火墙规则端口格式无效 (%s)，支持单端口如 443 或区间如 8000-8080", i+1, portRange))
+			}
+		}
 		enabled := true
 		if in.Enabled != nil {
 			enabled = *in.Enabled
@@ -1143,10 +1206,10 @@ func (s *NetworkService) ReplaceFirewallRules(ctx context.Context, actor Actor, 
 			NetworkID:   networkID,
 			Priority:    prio,
 			Action:      action,
-			SrcSelector: strings.TrimSpace(in.SrcSelector),
-			DstSelector: strings.TrimSpace(in.DstSelector),
+			SrcSelector: srcSel,
+			DstSelector: dstSel,
 			Protocol:    proto,
-			PortRange:   strings.TrimSpace(in.PortRange),
+			PortRange:   portRange,
 			Description: strings.TrimSpace(in.Description),
 			Enabled:     enabled,
 		}
@@ -1433,6 +1496,22 @@ func (s *NetworkService) SyncClientTunnel(
 	quota, _ := s.userRepo.GetQuota(ctx, peer.UserID)
 	snapshot := s.buildClientQuotaSnapshot(peer, quota)
 
+	// Do not disclose active mesh topology, real underlay peer endpoints, or decrypted PSK to
+	// disabled/suspended devices or inactive networks/accounts.
+	ownerInactive := s.checkOwnerTrafficAndExpiryOnly(ctx, peer.UserID) != nil
+	if net.Status != model.NetworkStatusActive || peer.Status != model.PeerStatusActive || ownerInactive {
+		if snapshot.Status == model.PeerStatusActive {
+			snapshot.Status = model.PeerStatusDisabled
+		}
+		return &ClientSyncResult{
+			UpToDate:      false,
+			ConfigVersion: peer.ConfigVersion,
+			Config:        nil,
+			QuotaSnapshot: snapshot,
+			LANPeers:      []LANPeerDirectoryEntry{},
+		}, nil
+	}
+
 	// Build LAN peer directory when network is in mesh mode so friends can see online peers & ping IPs.
 	lanPeers := make([]LANPeerDirectoryEntry, 0)
 	if net.IsolationMode == model.IsolationMesh && peer.Status == model.PeerStatusActive {
@@ -1622,7 +1701,10 @@ func (s *NetworkService) allocateAndCreatePeer(
 			ConfigVersion:   1,
 		}
 		if err := s.peerRepo.Create(txCtx, peer); err != nil {
-			return apperr.Conflict("注册设备失败：WireGuard 公钥在该网络中已存在")
+			if repo.IsUniqueViolation(err) {
+				return apperr.Conflict("注册设备失败：WireGuard 公钥或分配地址在该网络中已存在")
+			}
+			return apperr.Internal("创建设备记录失败", err)
 		}
 
 		createdPeer = peer
@@ -1952,7 +2034,7 @@ func (s *NetworkService) buildClientEnrollResult(
 }
 
 func (s *NetworkService) buildClientQuotaSnapshot(peer *model.Peer, quota *model.UserQuota) ClientQuotaSnapshot {
-	up, down := effectiveRates(peer, quota)
+	up, down := model.EffectivePeerRates(peer, quota)
 	var used, limit int64
 	var exp *time.Time
 	if quota != nil {
@@ -1971,17 +2053,20 @@ func (s *NetworkService) buildClientQuotaSnapshot(peer *model.Peer, quota *model
 }
 
 func (s *NetworkService) buildNetworkView(ctx context.Context, subject rbac.Subject, net *model.Network) (*NetworkView, error) {
-	gwIP, _, _ := ipam.GatewayIPv4(net.CIDRv4)
-	caps, _ := protocol.CapabilitiesForDriver(net.DriverType)
-	effPrivs := s.rbacEngine.Resolve(subject, "/networks/"+net.ID).SortedSlice()
-
-	peers, _ := s.peerRepo.ListAllByNetwork(ctx, net.ID)
+	peers, _ := s.peerRepo.ListAllLightForStats(ctx, []string{net.ID})
 	onlineCnt := 0
 	for i := range peers {
 		if model.IsPeerOnline(&peers[i]) {
 			onlineCnt++
 		}
 	}
+	return s.buildNetworkViewWithCounts(subject, net, len(peers), onlineCnt), nil
+}
+
+func (s *NetworkService) buildNetworkViewWithCounts(subject rbac.Subject, net *model.Network, peerCnt, onlineCnt int) *NetworkView {
+	gwIP, _, _ := ipam.GatewayIPv4(net.CIDRv4)
+	caps, _ := protocol.CapabilitiesForDriver(net.DriverType)
+	effPrivs := s.rbacEngine.Resolve(subject, "/networks/"+net.ID).SortedSlice()
 
 	netCopy := *net
 	if netCopy.DriverMeta.Data != nil {
@@ -2000,14 +2085,14 @@ func (s *NetworkService) buildNetworkView(ctx context.Context, subject rbac.Subj
 		GatewayIPv4:         gwIP,
 		Capabilities:        caps,
 		EffectivePrivileges: effPrivs,
-		PeerCount:           len(peers),
+		PeerCount:           peerCnt,
 		OnlinePeerCount:     onlineCnt,
 		NodeConnected:       s.agentHub.IsNodeConnected(net.NodeID),
-	}, nil
+	}
 }
 
 func (s *NetworkService) buildPeerView(peer *model.Peer, quota *model.UserQuota) PeerView {
-	up, down := effectiveRates(peer, quota)
+	up, down := model.EffectivePeerRates(peer, quota)
 	online := model.IsPeerOnline(peer)
 	var rxBps, txBps int64
 	if online {
@@ -2023,18 +2108,96 @@ func (s *NetworkService) buildPeerView(peer *model.Peer, quota *model.UserQuota)
 	}
 }
 
-func effectiveRates(peer *model.Peer, quota *model.UserQuota) (upKbps, downKbps int) {
-	if quota != nil {
-		upKbps = quota.DefaultUpKbps
-		downKbps = quota.DefaultDownKbps
+// EnsureNetworkDERPCert loads or atomically generates/renews (<30d remaining) the self-signed DERP TLS
+// certificate for a Tailscale network under a row-level FOR UPDATE lock to prevent concurrent cert desync.
+func (s *NetworkService) EnsureNetworkDERPCert(ctx context.Context, netModel *model.Network, host string) (sha256Hex string, rotated bool) {
+	if netModel == nil {
+		return "", false
 	}
-	if peer.RateUpKbps != nil {
-		upKbps = *peer.RateUpKbps
+	if meta := netModel.DriverMeta.Data; meta != nil {
+		existingCert, _ := meta["derp_cert_pem"].(string)
+		existingKeyEnc, _ := meta["derp_key_enc"].(string)
+		if existingCert != "" && existingKeyEnc != "" {
+			if shaHex, expAt, err := crypto.ParseDERPCertInfo(existingCert); err == nil && time.Until(expAt) > 30*24*time.Hour {
+				if decKey, decErr := s.vault.DecryptWithAAD(existingKeyEnc, "derp:"+netModel.ID); decErr == nil && decKey != "" {
+					return shaHex, false
+				}
+			}
+		}
 	}
-	if peer.RateDownKbps != nil {
-		downKbps = *peer.RateDownKbps
+
+	var outSHA string
+	var didRotate bool
+	_ = s.store.WithinTx(ctx, func(txCtx context.Context) error {
+		lockedNet, err := s.networkRepo.LockByID(txCtx, netModel.ID)
+		if err != nil || lockedNet == nil {
+			return err
+		}
+		meta := cloneMetaMap(lockedNet.DriverMeta.Data)
+		existingCert, _ := meta["derp_cert_pem"].(string)
+		existingKeyEnc, _ := meta["derp_key_enc"].(string)
+		if existingCert != "" && existingKeyEnc != "" {
+			if shaHex, expAt, err := crypto.ParseDERPCertInfo(existingCert); err == nil && time.Until(expAt) > 30*24*time.Hour {
+				if decKey, decErr := s.vault.DecryptWithAAD(existingKeyEnc, "derp:"+lockedNet.ID); decErr == nil && decKey != "" {
+					outSHA = shaHex
+					netModel.DriverMeta = lockedNet.DriverMeta
+					return nil
+				}
+			}
+		}
+
+		certPEM, keyPEM, shaHex, _, genErr := crypto.GenerateSelfSignedDERPCert(host)
+		if genErr != nil {
+			return genErr
+		}
+		keyEnc, encErr := s.vault.EncryptWithAAD(keyPEM, "derp:"+lockedNet.ID)
+		if encErr != nil {
+			return encErr
+		}
+		meta["derp_cert_pem"] = certPEM
+		meta["derp_key_enc"] = keyEnc
+		meta["derp_cert_sha256"] = shaHex
+		lockedNet.DriverMeta = model.NewJSONB(meta)
+		if err := s.networkRepo.Save(txCtx, lockedNet); err != nil {
+			return err
+		}
+		netModel.DriverMeta = lockedNet.DriverMeta
+		outSHA = shaHex
+		didRotate = true
+		return nil
+	})
+	return outSHA, didRotate
+}
+
+func validateFirewallSelector(sel string) error {
+	s := strings.TrimSpace(sel)
+	switch {
+	case strings.EqualFold(s, "all") || s == "*" || strings.EqualFold(s, "network"):
+		return nil
+	case strings.HasPrefix(s, "peer:"):
+		if _, err := uuid.Parse(strings.TrimSpace(strings.TrimPrefix(s, "peer:"))); err != nil {
+			return fmt.Errorf("peer:<uuid> 格式错误")
+		}
+		return nil
+	case strings.HasPrefix(s, "user:"):
+		if _, err := uuid.Parse(strings.TrimSpace(strings.TrimPrefix(s, "user:"))); err != nil {
+			return fmt.Errorf("user:<uuid> 格式错误")
+		}
+		return nil
+	case strings.HasPrefix(s, "group:"):
+		if _, err := uuid.Parse(strings.TrimSpace(strings.TrimPrefix(s, "group:"))); err != nil {
+			return fmt.Errorf("group:<uuid> 格式错误")
+		}
+		return nil
+	default:
+		if pfx, err := netip.ParsePrefix(s); err == nil && pfx.Addr().Is4() {
+			return nil
+		}
+		if addr, err := netip.ParseAddr(s); err == nil && addr.Is4() {
+			return nil
+		}
+		return fmt.Errorf("仅支持 all、network、peer:<id>、user:<id>、group:<id> 或有效 IPv4 地址/网段 (%s)", s)
 	}
-	return upKbps, downKbps
 }
 
 func cleanDNSList(raw []string) []string {

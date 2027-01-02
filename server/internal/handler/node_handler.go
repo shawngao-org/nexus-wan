@@ -131,6 +131,7 @@ func (h *NodeHandler) AgentStream(c *gin.Context) {
 		return
 	}
 
+	conn.SetReadLimit(64 * 1024) // Bound pre-auth handshake frame size against OOM DoS
 	_ = conn.SetReadDeadline(time.Now().Add(12 * time.Second))
 	_ = conn.SetWriteDeadline(time.Now().Add(12 * time.Second))
 	sessionCipher, hsErr := crypto.ServerAcceptE2EEHandshake(conn, lookupID, authPSK)

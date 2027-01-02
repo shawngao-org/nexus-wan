@@ -91,23 +91,27 @@ func (e *LifecycleEnforcer) runQuotaAndExpirySweep(ctx context.Context) {
 		q := &quotas[i]
 		isExpired := q.ExpiresAt != nil && !q.ExpiresAt.After(now)
 
-		// 1. Monthly / Periodic Traffic Reset Check
+		// 1. Monthly / Periodic Traffic Reset Check (atomic column update to avoid clobbering concurrent traffic)
 		if q.QuotaResetAt != nil && !q.QuotaResetAt.After(now) {
 			nextReset := q.QuotaResetAt.AddDate(0, 1, 0)
 			for !nextReset.After(now) {
 				nextReset = nextReset.AddDate(0, 1, 0)
 			}
-			q.TrafficUsedBytes = 0
-			q.QuotaResetAt = &nextReset
-			q.UpdatedAt = now
-			if err := e.userRepo.SaveQuota(ctx, q); err != nil {
-				e.log.Error("failed to reset periodic quota", slog.String("user_id", q.UserID), slog.Any("error", err))
+			didReset, resetErr := e.userRepo.ResetPeriodicQuotaAtomically(ctx, q.UserID, nextReset, now)
+			if resetErr != nil {
+				e.log.Error("failed to reset periodic quota", slog.String("user_id", q.UserID), slog.Any("error", resetErr))
 				continue
 			}
-			if !isExpired {
-				if restored, rErr := e.peerRepo.TransitionUserPeersStatus(ctx, q.UserID, model.PeerStatusSuspendedQuota, model.PeerStatusActive); rErr == nil && len(restored) > 0 {
-					collectNodes(restored)
-					e.webhooks.Emit("peer.restored", map[string]any{"user_id": q.UserID, "reason": "periodic_quota_reset"})
+			if didReset {
+				q.TrafficUsedBytes = 0
+				q.QuotaResetAt = &nextReset
+				if !isExpired {
+					if owner, uErr := e.userRepo.FindByID(ctx, q.UserID); uErr == nil && owner != nil && owner.Status == model.UserStatusActive {
+						if restored, rErr := e.peerRepo.TransitionUserPeersStatus(ctx, q.UserID, model.PeerStatusSuspendedQuota, model.PeerStatusActive); rErr == nil && len(restored) > 0 {
+							collectNodes(restored)
+							e.webhooks.Emit("peer.restored", map[string]any{"user_id": q.UserID, "reason": "periodic_quota_reset"})
+						}
+					}
 				}
 			}
 		}
@@ -150,6 +154,9 @@ func (e *LifecycleEnforcer) runMaintenanceGC(ctx context.Context) {
 	now := time.Now().UTC()
 	_ = e.peerRepo.DeleteExpiredEnrollTokens(ctx, now)
 	_ = e.userRepo.DeleteExpiredSessions(ctx, now)
+	if e.sse != nil {
+		e.sse.PruneStalePeerRates(90 * time.Second)
+	}
 	for _, lim := range e.limiters {
 		lim.Prune()
 	}

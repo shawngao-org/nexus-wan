@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/nexuswan/nexuswan/packages/go-pkg/apperr"
 	"github.com/nexuswan/nexuswan/packages/go-pkg/crypto"
+	"github.com/nexuswan/nexuswan/packages/go-pkg/protocol"
 	"github.com/nexuswan/nexuswan/server/internal/agenthub"
 	"github.com/nexuswan/nexuswan/server/internal/config"
 	"github.com/nexuswan/nexuswan/server/internal/engine"
@@ -61,7 +63,10 @@ type ClientDownloadsUpdateInput struct {
 	Items             []ClientDownloadItemUpdate `json:"items"`
 }
 
-var udpPortRangeRegex = regexp.MustCompile(`^\d{2,5}(-\d{2,5})?$`)
+var (
+	udpPortRangeRegex       = regexp.MustCompile(`^\d{2,5}(-\d{2,5})?$`)
+	validContainerImageRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/@:-]{0,254}$`)
+)
 
 type SystemSettings struct {
 	PublicServerURL   string `json:"public_server_url"`
@@ -157,7 +162,7 @@ func (s *SystemService) GetSettings(ctx context.Context) (*SystemSettings, error
 	}
 	portRange := strings.TrimSpace(stored[settingKeyAgentUDPPortRange])
 	if portRange == "" {
-		portRange = "51820-51830"
+		portRange = protocol.DefaultAgentUDPPortRange
 	}
 
 	return &SystemSettings{
@@ -205,7 +210,7 @@ func (s *SystemService) UpdateSettings(ctx context.Context, actor Actor, in Syst
 
 	if in.AgentDockerImage != nil {
 		img := strings.TrimSpace(*in.AgentDockerImage)
-		if img == "" || strings.ContainsAny(img, " \t\r\n\"'\\`;$&|") {
+		if !validContainerImageRe.MatchString(img) {
 			return nil, apperr.BadRequest("节点容器镜像名称不合法")
 		}
 		updates[settingKeyAgentDockerImage] = img
@@ -238,15 +243,57 @@ func BuildAgentStreamURL(base string) string {
 	cleaned = strings.TrimRight(cleaned, "/")
 	cleaned = strings.TrimSuffix(cleaned, "/api/v1/agent/stream")
 	cleaned = strings.TrimRight(cleaned, "/")
+	if cleaned == "" {
+		return "ws://localhost:8080/api/v1/agent/stream"
+	}
 
 	if strings.HasPrefix(cleaned, "https://") {
 		cleaned = "wss://" + strings.TrimPrefix(cleaned, "https://")
 	} else if strings.HasPrefix(cleaned, "http://") {
 		cleaned = "ws://" + strings.TrimPrefix(cleaned, "http://")
 	} else if !strings.HasPrefix(cleaned, "ws://") && !strings.HasPrefix(cleaned, "wss://") {
-		cleaned = "ws://" + cleaned
+		if shouldDefaultEndpointToHTTP(cleaned) {
+			cleaned = "ws://" + cleaned
+		} else {
+			cleaned = "wss://" + cleaned
+		}
 	}
 	return cleaned + "/api/v1/agent/stream"
+}
+
+func shouldDefaultEndpointToHTTP(rawHostPort string) bool {
+	authority := rawHostPort
+	if idx := strings.IndexByte(authority, '/'); idx >= 0 {
+		authority = authority[:idx]
+	}
+	host := authority
+	port := ""
+	if strings.HasPrefix(authority, "[") {
+		if end := strings.IndexByte(authority, ']'); end >= 0 {
+			host = authority[1:end]
+			rest := authority[end+1:]
+			port = strings.TrimPrefix(rest, ":")
+		}
+	} else if strings.Count(authority, ":") == 1 {
+		if h, p, ok := strings.Cut(authority, ":"); ok {
+			host = h
+			port = p
+		}
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	if port == "443" {
+		return false
+	}
+	if port == "80" || port == "8080" || port == "8090" {
+		return true
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+		return true
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	return false
 }
 
 func normalizeBaseEndpoint(raw string, allowWS bool) (string, error) {
@@ -254,12 +301,15 @@ func normalizeBaseEndpoint(raw string, allowWS bool) (string, error) {
 	if cleaned == "" {
 		return "", nil
 	}
+	if strings.ContainsAny(cleaned, " \t\r\n\"'`\\$;|&<>()") {
+		return "", apperr.BadRequest("地址包含非法控制或命令字符")
+	}
 	cleaned = strings.TrimRight(cleaned, "/")
 	cleaned = strings.TrimSuffix(cleaned, "/api/v1/agent/stream")
 	cleaned = strings.TrimRight(cleaned, "/")
 
 	if !strings.Contains(cleaned, "://") {
-		if strings.HasPrefix(cleaned, "localhost") || strings.HasPrefix(cleaned, "127.") {
+		if shouldDefaultEndpointToHTTP(cleaned) {
 			cleaned = "http://" + cleaned
 		} else {
 			cleaned = "https://" + cleaned
@@ -267,9 +317,11 @@ func normalizeBaseEndpoint(raw string, allowWS bool) (string, error) {
 	}
 
 	parsed, err := url.Parse(cleaned)
-	if err != nil || parsed.Host == "" {
+	if err != nil || parsed.Host == "" || parsed.User != nil {
 		return "", apperr.BadRequest("请填写有效的域名或 IP 地址（如 https://wan.example.com）")
 	}
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
 
 	switch parsed.Scheme {
 	case "http", "https":
@@ -305,24 +357,23 @@ func (s *SystemService) GetClusterOverview(ctx context.Context) (*ClusterOvervie
 		return nil, apperr.Internal("查询网络指标失败", err)
 	}
 	activeNets := 0
-	totalPeers := 0
-	onlinePeers := 0
-	suspendedPeers := 0
-
 	for _, net := range nets {
 		if net.Status == model.NetworkStatusActive {
 			activeNets++
 		}
-		peers, _ := s.peerRepo.ListAllByNetwork(ctx, net.ID)
-		totalPeers += len(peers)
-		for i := range peers {
-			p := &peers[i]
-			if model.IsPeerOnline(p) {
-				onlinePeers++
-			}
-			if p.Status == model.PeerStatusSuspendedQuota || p.Status == model.PeerStatusSuspendedExpired {
-				suspendedPeers++
-			}
+	}
+
+	allPeers, _ := s.peerRepo.ListAllLightForStats(ctx, nil)
+	totalPeers := len(allPeers)
+	onlinePeers := 0
+	suspendedPeers := 0
+	for i := range allPeers {
+		p := &allPeers[i]
+		if model.IsPeerOnline(p) {
+			onlinePeers++
+		}
+		if p.Status == model.PeerStatusSuspendedQuota || p.Status == model.PeerStatusSuspendedExpired {
+			suspendedPeers++
 		}
 	}
 
@@ -449,10 +500,8 @@ func (s *SystemService) ListAuditLogs(
 	}, pageReq)
 }
 
-const defaultClientReleaseVersion = "0.1.6"
-
 func defaultClientDownloadsCatalog() ClientDownloadsConfig {
-	ver := defaultClientReleaseVersion
+	ver := protocol.BuildVersion
 	return ClientDownloadsConfig{
 		Version:           ver,
 		DockerClientImage: "ghcr.io/nexuswan/nexuswan-client:latest",
@@ -664,7 +713,7 @@ func (s *SystemService) UpdateClientDownloadsConfig(
 
 	if in.DockerClientImage != nil {
 		img := strings.TrimSpace(*in.DockerClientImage)
-		if img == "" || strings.ContainsAny(img, " \t\r\n\"'\\`;$&|") {
+		if !validContainerImageRe.MatchString(img) {
 			return nil, apperr.BadRequest("Docker 客户端镜像地址不合法")
 		}
 		current.DockerClientImage = img

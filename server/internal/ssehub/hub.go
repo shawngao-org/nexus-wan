@@ -152,3 +152,18 @@ func (h *Hub) AggregateClusterRates() (totalRxBps, totalTxBps int64) {
 	}
 	return totalRxBps, totalTxBps
 }
+
+// PruneStalePeerRates garbage-collects idle peer bitrate entries older than maxAge.
+func (h *Hub) PruneStalePeerRates(maxAge time.Duration) {
+	if maxAge <= 0 {
+		maxAge = 90 * time.Second
+	}
+	cutoff := time.Now().UTC().Add(-maxAge)
+	h.rateMu.Lock()
+	for id, r := range h.peerRates {
+		if r.UpdatedAt.Before(cutoff) {
+			delete(h.peerRates, id)
+		}
+	}
+	h.rateMu.Unlock()
+}

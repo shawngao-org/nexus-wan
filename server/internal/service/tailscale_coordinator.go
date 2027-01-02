@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/nexuswan/nexuswan/packages/go-pkg/apperr"
 	"github.com/nexuswan/nexuswan/packages/go-pkg/crypto"
+	"github.com/nexuswan/nexuswan/packages/go-pkg/ipam"
 	"github.com/nexuswan/nexuswan/packages/go-pkg/protocol"
 	"github.com/nexuswan/nexuswan/packages/go-pkg/rbac"
 	"github.com/nexuswan/nexuswan/server/internal/model"
@@ -571,9 +572,11 @@ func (c *TailscaleCoordinator) handleMachineRegister(w http.ResponseWriter, r *h
 
 	// 1. Explicit client logout (`tailscale logout` sends Expiry in the past)
 	if !req.Expiry.IsZero() && req.Expiry.Before(time.Now().Add(-5*time.Second)) {
-		if existing, _ := c.svc.peerRepo.FindByPublicKey(ctx, pubKeyB64); existing != nil {
-			c.svc.markPeerDisconnectedAndBroadcast(ctx, existing)
-			c.NotifyNetworkChanged(existing.NetworkID)
+		if !mkey.IsZero() {
+			if existing, _ := c.svc.peerRepo.FindByPublicKey(ctx, pubKeyB64); existing != nil && peerMatchesTailscaleMachineKey(existing, mkey) {
+				c.svc.markPeerDisconnectedAndBroadcast(ctx, existing)
+				c.NotifyNetworkChanged(existing.NetworkID)
+			}
 		}
 		c.writeRegisterJSON(w, tailcfg.RegisterResponse{
 			NodeKeyExpired:    true,
@@ -628,6 +631,11 @@ func (c *TailscaleCoordinator) handleMachineRegister(w http.ResponseWriter, r *h
 		return
 	}
 
+	if mkey.IsZero() {
+		http.Error(w, "missing noise machine key", http.StatusUnauthorized)
+		return
+	}
+
 	// 3. Pre-Auth Key registration (`--authkey=nxwts_...`)
 	if req.Auth != nil && strings.TrimSpace(req.Auth.AuthKey) != "" {
 		resp := c.registerWithPreAuthKey(ctx, &req, pubKeyB64, oldPubKeyB64, mkey.String(), hostname, deviceOS, osVersion, clientIP)
@@ -635,12 +643,17 @@ func (c *TailscaleCoordinator) handleMachineRegister(w http.ResponseWriter, r *h
 		return
 	}
 
-	// 4. Reconnecting existing registered device (or OldNodeKey key rotation)
+	// 4. Reconnecting existing registered device (or OldNodeKey key rotation) — strictly verified against Noise MachineKey!
 	existingPeer, _ := c.svc.peerRepo.FindByPublicKey(ctx, pubKeyB64)
+	if existingPeer != nil && !peerMatchesTailscaleMachineKey(existingPeer, mkey) {
+		c.writeRegisterJSON(w, tailcfg.RegisterResponse{
+			Error: "该节点公钥已绑定其他设备机器密钥 (MachineKey mismatch)",
+		})
+		return
+	}
 	if existingPeer == nil && oldPubKeyB64 != "" {
 		if prevPeer, _ := c.svc.peerRepo.FindByPublicKey(ctx, oldPubKeyB64); prevPeer != nil {
-			storedMK, _ := prevPeer.PeerMeta.Data["machine_key"].(string)
-			if storedMK == "" || storedMK == mkey.String() {
+			if peerMatchesTailscaleMachineKey(prevPeer, mkey) {
 				prevPeer.PublicKey = pubKeyB64
 				_ = c.svc.peerRepo.Save(ctx, prevPeer)
 				existingPeer = prevPeer
@@ -702,9 +715,19 @@ func (c *TailscaleCoordinator) getOrCreatePendingTicket(
 	c.ticketMu.Lock()
 	defer c.ticketMu.Unlock()
 
-	for _, existing := range c.tickets {
-		if existing.PubKeyB64 == pubKeyB64 && !existing.completed && existing.ExpiresAt.After(now.Add(2*time.Minute)) {
+	for id, existing := range c.tickets {
+		if !existing.ExpiresAt.After(now) {
+			delete(c.tickets, id)
+			continue
+		}
+		if existing.PubKeyB64 == pubKeyB64 && existing.MachineKey == machineKey && !existing.completed && existing.ExpiresAt.After(now.Add(2*time.Minute)) {
 			return existing
+		}
+	}
+	if len(c.tickets) >= 4096 {
+		for id := range c.tickets {
+			delete(c.tickets, id)
+			break
 		}
 	}
 
@@ -740,12 +763,42 @@ type upsertTSPeerParams struct {
 	CapVer        int
 }
 
+func peerMatchesTailscaleMachineKey(peer *model.Peer, mkey key.MachinePublic) bool {
+	if peer == nil || mkey.IsZero() {
+		return false
+	}
+	return peerMatchesTailscaleMachineKeyStr(peer, mkey.String())
+}
+
+func peerMatchesTailscaleMachineKeyStr(peer *model.Peer, machineKey string) bool {
+	if peer == nil || strings.TrimSpace(machineKey) == "" || peer.ClientMode != model.ClientModeTailscale {
+		return false
+	}
+	if peer.PeerMeta.Data == nil {
+		// Trust-On-First-Use for pre-existing Tailscale peers registered before machine_key binding
+		return true
+	}
+	storedMK, _ := peer.PeerMeta.Data["machine_key"].(string)
+	storedMK = strings.TrimSpace(storedMK)
+	return storedMK == "" || storedMK == machineKey
+}
+
 func (c *TailscaleCoordinator) upsertTailscalePeer(ctx context.Context, p upsertTSPeerParams) (*model.Peer, string, error) {
 	var oldNodeIDToSync string
 
 	existing, _ := c.svc.peerRepo.FindByPublicKey(ctx, p.PubKeyB64)
+	if existing != nil && (!peerMatchesTailscaleMachineKeyStr(existing, p.MachineKey) || existing.UserID != p.OwnerUserID) {
+		if existing.NetworkID == p.TargetNetwork.ID {
+			return nil, "", apperr.Conflict("该节点公钥已被其他设备占用")
+		}
+		existing = nil
+	}
 	if existing == nil && p.OldPubKeyB64 != "" {
-		existing, _ = c.svc.peerRepo.FindByPublicKey(ctx, p.OldPubKeyB64)
+		if cand, _ := c.svc.peerRepo.FindByPublicKey(ctx, p.OldPubKeyB64); cand != nil {
+			if peerMatchesTailscaleMachineKeyStr(cand, p.MachineKey) && cand.UserID == p.OwnerUserID {
+				existing = cand
+			}
+		}
 	}
 
 	if existing != nil {
@@ -919,9 +972,21 @@ func (c *TailscaleCoordinator) handleMachineMap(w http.ResponseWriter, r *http.R
 
 	pubKeyB64 := crypto.NodePublicToBase64(req.NodeKey)
 	peer, err := c.svc.peerRepo.FindByPublicKey(ctx, pubKeyB64)
-	if err != nil || peer == nil {
-		http.Error(w, "unknown node key", http.StatusUnauthorized)
+	if err != nil || peer == nil || !peerMatchesTailscaleMachineKey(peer, mkey) {
+		http.Error(w, "unknown or unauthorized node key", http.StatusUnauthorized)
 		return
+	}
+	if !mkey.IsZero() {
+		var storedMK string
+		if peer.PeerMeta.Data != nil {
+			storedMK, _ = peer.PeerMeta.Data["machine_key"].(string)
+		}
+		if strings.TrimSpace(storedMK) == "" {
+			meta := cloneMetaMap(peer.PeerMeta.Data)
+			meta["machine_key"] = mkey.String()
+			peer.PeerMeta = model.NewJSONB(meta)
+			_ = c.svc.peerRepo.Save(ctx, peer)
+		}
 	}
 
 	netModel, err := c.svc.networkRepo.FindByID(ctx, peer.NetworkID)
@@ -1115,24 +1180,29 @@ func (c *TailscaleCoordinator) updatePeerRuntimeFromMapRequest(
 
 		// Auto-discover advertised subnet routes (`--advertise-routes` / `--advertise-exit-node`) as disabled pending routes in RoutesPanel!
 		if len(req.Hostinfo.RoutableIPs) > 0 {
-			advList := make([]string, 0, len(req.Hostinfo.RoutableIPs))
+			const maxAdvertisedPerPeer = 32
+			const maxTotalRoutesPerNet = 200
+			advList := make([]string, 0, min(len(req.Hostinfo.RoutableIPs), maxAdvertisedPerPeer))
 			existingRoutes, _ := c.svc.networkRepo.ListRoutes(ctx, netModel.ID)
 			existingCIDRs := make(map[string]struct{}, len(existingRoutes))
 			for _, rt := range existingRoutes {
 				existingCIDRs[rt.DestinationCIDR] = struct{}{}
 			}
-			netPfx, _ := netip.ParsePrefix(netModel.CIDRv4)
 
 			for _, pfx := range req.Hostinfo.RoutableIPs {
+				if len(advList) >= maxAdvertisedPerPeer {
+					break
+				}
 				if !pfx.Addr().Is4() {
 					continue
 				}
-				masked := pfx.Masked().String()
-				advList = append(advList, masked)
-				if masked == netPfx.Masked().String() {
+				validPfx, vErr := ipam.ValidateRoutableSubnetCIDR(pfx.Masked().String(), netModel.CIDRv4)
+				if vErr != nil {
 					continue
 				}
-				if _, exists := existingCIDRs[masked]; !exists {
+				masked := validPfx.String()
+				advList = append(advList, masked)
+				if _, exists := existingCIDRs[masked]; !exists && len(existingCIDRs) < maxTotalRoutesPerNet {
 					peerIDCopy := peer.ID
 					desc := fmt.Sprintf("Tailscale 终端上报路由 (%s)", peer.Name)
 					if masked == "0.0.0.0/0" {
@@ -1464,25 +1534,10 @@ func (c *TailscaleCoordinator) buildNetworkDERPMap(ctx context.Context, netModel
 
 	host, port := parseEndpointHostPort(netModel.PublicEndpoint, fallbackHost, netModel.ListenPort)
 
-	// Ensure self-signed DERP cert SHA-256 is ready in DriverMeta
-	certSHA256 := ""
-	if netModel.DriverMeta.Data != nil {
-		certSHA256, _ = netModel.DriverMeta.Data["derp_cert_sha256"].(string)
-	}
-	if certSHA256 == "" {
-		certPEM, keyPEM, shaHex, _, err := crypto.GenerateSelfSignedDERPCert(host)
-		if err == nil {
-			if keyEnc, encErr := c.svc.vault.EncryptWithAAD(keyPEM, "derp:"+netModel.ID); encErr == nil {
-				meta := cloneMetaMap(netModel.DriverMeta.Data)
-				meta["derp_cert_pem"] = certPEM
-				meta["derp_key_enc"] = keyEnc
-				meta["derp_cert_sha256"] = shaHex
-				netModel.DriverMeta = model.NewJSONB(meta)
-				_ = c.svc.networkRepo.Save(ctx, netModel)
-				certSHA256 = shaHex
-				c.svc.agentHub.NotifyNodeConfigChanged(ctx, netModel.NodeID)
-			}
-		}
+	// Ensure self-signed DERP cert SHA-256 is ready and unexpired (<30d renewal) under a transactional lock
+	certSHA256, certChanged := c.svc.EnsureNetworkDERPCert(ctx, netModel, host)
+	if certChanged {
+		c.svc.agentHub.NotifyNodeConfigChanged(ctx, netModel.NodeID)
 	}
 
 	derpNode := &tailcfg.DERPNode{

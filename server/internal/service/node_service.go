@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/nexuswan/nexuswan/packages/go-pkg/apperr"
 	"github.com/nexuswan/nexuswan/packages/go-pkg/crypto"
+	"github.com/nexuswan/nexuswan/packages/go-pkg/protocol"
 	"github.com/nexuswan/nexuswan/packages/go-pkg/rbac"
 	"github.com/nexuswan/nexuswan/server/internal/agenthub"
 	"github.com/nexuswan/nexuswan/server/internal/config"
@@ -96,17 +97,23 @@ func (s *NodeService) ListNodes(ctx context.Context, subject rbac.Subject) ([]No
 	if err != nil {
 		return nil, apperr.Internal("查询边缘节点列表失败", err)
 	}
-	views := make([]NodeView, 0, len(nodes))
+	visible := make([]model.GatewayNode, 0, len(nodes))
+	nodeIDs := make([]string, 0, len(nodes))
 	for _, n := range nodes {
 		if !s.rbacEngine.Has(subject, "/nodes/"+n.ID, rbac.PrivNodeAudit) {
 			continue
 		}
-		netCnt, _ := s.networkRepo.CountByNodeID(ctx, n.ID)
-		views = append(views, NodeView{
+		visible = append(visible, n)
+		nodeIDs = append(nodeIDs, n.ID)
+	}
+	netCounts, _ := s.networkRepo.CountByNodeIDs(ctx, nodeIDs)
+	views := make([]NodeView, len(visible))
+	for i, n := range visible {
+		views[i] = NodeView{
 			GatewayNode:  n,
 			Connected:    s.agentHub.IsNodeConnected(n.ID),
-			NetworkCount: netCnt,
-		})
+			NetworkCount: netCounts[n.ID],
+		}
 	}
 	return views, nil
 }
@@ -127,11 +134,11 @@ func (s *NodeService) GetNode(ctx context.Context, nodeID string) (*NodeView, er
 func (s *NodeService) CreateNode(ctx context.Context, actor Actor, in CreateNodeInput) (*CreateNodeResult, error) {
 	name := strings.TrimSpace(in.Name)
 	host := strings.TrimSpace(in.PublicHost)
-	if len(name) < 2 || len(name) > 64 {
-		return nil, apperr.BadRequest("节点名称长度需在 2-64 字符之间")
+	if len(name) < 2 || len(name) > 64 || strings.ContainsAny(name, "\r\n\t") {
+		return nil, apperr.BadRequest("节点名称长度需在 2-64 字符之间且不含控制字符")
 	}
-	if host == "" {
-		return nil, apperr.BadRequest("必须填写节点公网连接域名或 IP")
+	if host == "" || strings.ContainsAny(host, " \r\n\t\"'`\\;$&|<>") {
+		return nil, apperr.BadRequest("必须填写合法的节点公网连接域名或 IP")
 	}
 
 	mult := 1.0
@@ -142,6 +149,9 @@ func (s *NodeService) CreateNode(ctx context.Context, actor Actor, in CreateNode
 		mult = *in.TrafficMultiplier
 	}
 	region := strings.TrimSpace(in.Region)
+	if strings.ContainsAny(region, "\r\n\t") {
+		return nil, apperr.BadRequest("地域标识不能包含控制字符")
+	}
 	if region == "" {
 		region = "default"
 	}
@@ -164,7 +174,10 @@ func (s *NodeService) CreateNode(ctx context.Context, actor Actor, in CreateNode
 		DesiredRevision:   1,
 	}
 	if err := s.nodeRepo.CreateNode(ctx, node); err != nil {
-		return nil, apperr.Conflict("同名边缘节点已存在")
+		if repo.IsUniqueViolation(err) {
+			return nil, apperr.Conflict("同名边缘节点已存在")
+		}
+		return nil, apperr.Internal("创建边缘节点失败", err)
 	}
 
 	s.audit.Record(ctx, actor, "node.create", "/nodes/"+node.ID, node.ID, "注册新边缘网关节点 "+node.Name, nil)
@@ -184,13 +197,25 @@ func (s *NodeService) UpdateNode(ctx context.Context, actor Actor, nodeID string
 	}
 
 	if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
-		node.Name = strings.TrimSpace(*in.Name)
+		cleanName := strings.TrimSpace(*in.Name)
+		if len(cleanName) < 2 || len(cleanName) > 64 || strings.ContainsAny(cleanName, "\r\n\t") {
+			return nil, apperr.BadRequest("节点名称长度需在 2-64 字符之间且不含控制字符")
+		}
+		node.Name = cleanName
 	}
 	if in.Region != nil && strings.TrimSpace(*in.Region) != "" {
-		node.Region = strings.TrimSpace(*in.Region)
+		cleanRegion := strings.TrimSpace(*in.Region)
+		if strings.ContainsAny(cleanRegion, "\r\n\t") {
+			return nil, apperr.BadRequest("地域标识不能包含控制字符")
+		}
+		node.Region = cleanRegion
 	}
 	if in.PublicHost != nil && strings.TrimSpace(*in.PublicHost) != "" {
-		node.PublicHost = strings.TrimSpace(*in.PublicHost)
+		cleanHost := strings.TrimSpace(*in.PublicHost)
+		if strings.ContainsAny(cleanHost, " \r\n\t\"'`\\;$&|<>") {
+			return nil, apperr.BadRequest("节点公网连接域名或 IP 包含非法字符")
+		}
+		node.PublicHost = cleanHost
 	}
 	if in.TrafficMultiplier != nil {
 		if *in.TrafficMultiplier < 0 || *in.TrafficMultiplier > 100 {
@@ -214,7 +239,10 @@ func (s *NodeService) UpdateNode(ctx context.Context, actor Actor, nodeID string
 	}
 
 	if err := s.nodeRepo.SaveNode(ctx, node); err != nil {
-		return nil, apperr.Conflict("更新边缘节点失败，名称可能冲突")
+		if repo.IsUniqueViolation(err) {
+			return nil, apperr.Conflict("更新边缘节点失败，名称可能冲突")
+		}
+		return nil, apperr.Internal("更新边缘节点失败", err)
 	}
 	s.audit.Record(ctx, actor, "node.update", "/nodes/"+node.ID, node.ID, "更新边缘节点配置 "+node.Name, nil)
 	return s.GetNode(ctx, node.ID)
@@ -304,10 +332,14 @@ func (s *NodeService) generateProtectedNodeCredentials(nodeID string) (plainToke
 	return plainToken, lookupHash, authKeyEnc, nil
 }
 
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
 func (s *NodeService) buildDeployCommands(ctx context.Context, nodeName, plainToken string) NodeDeployCommands {
 	baseURL := s.cfg.PublicServerURL
 	agentImage := s.cfg.AgentDockerImage
-	portRange := "51820-51830"
+	portRange := protocol.DefaultAgentUDPPortRange
 
 	if s.systemSvc != nil {
 		if settings, err := s.systemSvc.GetSettings(ctx); err == nil && settings != nil {
@@ -326,6 +358,7 @@ func (s *NodeService) buildDeployCommands(ctx context.Context, nodeName, plainTo
 	}
 
 	streamURL := BuildAgentStreamURL(baseURL)
+	safeCommentName := strings.NewReplacer("\r", " ", "\n", " ").Replace(nodeName)
 
 	dockerRun := fmt.Sprintf(
 		"docker run -d --name nexuswan-agent --restart unless-stopped \\\n"+
@@ -336,17 +369,20 @@ func (s *NodeService) buildDeployCommands(ctx context.Context, nodeName, plainTo
 			"  -p %s:%s/udp \\\n"+
 			"  -p %s:%s/tcp \\\n"+
 			"  -v nexuswan_agent_state:/var/lib/nexuswan-agent \\\n"+
-			"  -e NEXUS_SERVER_URL=%q \\\n"+
-			"  -e NEXUS_NODE_TOKEN=%q \\\n"+
+			"  -e NEXUS_SERVER_URL=%s \\\n"+
+			"  -e NEXUS_NODE_TOKEN=%s \\\n"+
 			"  %s",
-		portRange, portRange, portRange, portRange, streamURL, plainToken, agentImage,
+		portRange, portRange, portRange, portRange,
+		shellSingleQuote(streamURL),
+		shellSingleQuote(plainToken),
+		shellSingleQuote(agentImage),
 	)
 
 	dockerCompose := fmt.Sprintf(
 		"# NexusWAN Edge Agent (%s)\n"+
 			"services:\n"+
 			"  nexuswan-agent:\n"+
-			"    image: %s\n"+
+			"    image: %q\n"+
 			"    container_name: nexuswan-agent\n"+
 			"    restart: unless-stopped\n"+
 			"    cap_add: [NET_ADMIN, NET_RAW]\n"+
@@ -365,7 +401,7 @@ func (s *NodeService) buildDeployCommands(ctx context.Context, nodeName, plainTo
 			"      NEXUS_NODE_TOKEN: %q\n"+
 			"volumes:\n"+
 			"  agent_state:\n",
-		nodeName, agentImage, portRange, portRange, portRange, portRange, streamURL, plainToken,
+		safeCommentName, agentImage, portRange, portRange, portRange, portRange, streamURL, plainToken,
 	)
 
 	return NodeDeployCommands{

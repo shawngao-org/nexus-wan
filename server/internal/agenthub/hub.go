@@ -70,6 +70,8 @@ type Hub struct {
 	mu              sync.RWMutex
 	sessions        map[string]*agentSession
 	changeListeners []func(ctx context.Context, nodeID string)
+	batchMu         sync.Mutex
+	seenBatches     map[string]map[string]time.Time // nodeID -> batchID -> seenAt
 }
 
 func NewHub(
@@ -94,6 +96,7 @@ func NewHub(
 		webhooks:    webhooks,
 		log:         log.With(slog.String("module", "agenthub")),
 		sessions:    make(map[string]*agentSession),
+		seenBatches: make(map[string]map[string]time.Time),
 	}
 }
 
@@ -200,25 +203,29 @@ func (h *Hub) HandleAgentStream(ctx context.Context, node *model.GatewayNode, co
 	h.log.Info("edge agent connected", slog.String("node_id", node.ID), slog.String("node_name", node.Name))
 
 	defer func() {
+		wasCurrent := false
 		h.mu.Lock()
 		if current, ok := h.sessions[node.ID]; ok && current == sess {
 			delete(h.sessions, node.ID)
+			wasCurrent = true
 		}
 		h.mu.Unlock()
 		sess.close()
 
-		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = h.nodeRepo.MarkNodeOffline(bgCtx, node.ID)
-		h.sse.Publish("node.offline", "/nodes/"+node.ID, rbac.PrivNodeAudit, "", map[string]any{
-			"node_id":   node.ID,
-			"node_name": node.Name,
-		})
-		h.webhooks.Emit("node.offline", map[string]any{
-			"node_id":   node.ID,
-			"node_name": node.Name,
-		})
-		h.log.Info("edge agent disconnected", slog.String("node_id", node.ID))
+		if wasCurrent {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = h.nodeRepo.MarkNodeOffline(bgCtx, node.ID)
+			h.sse.Publish("node.offline", "/nodes/"+node.ID, rbac.PrivNodeAudit, "", map[string]any{
+				"node_id":   node.ID,
+				"node_name": node.Name,
+			})
+			h.webhooks.Emit("node.offline", map[string]any{
+				"node_id":   node.ID,
+				"node_name": node.Name,
+			})
+			h.log.Info("edge agent disconnected", slog.String("node_id", node.ID))
+		}
 	}()
 
 	// Send initial welcome frame + desired state snapshot immediately.
@@ -339,14 +346,63 @@ func (h *Hub) handleInboundEnvelope(ctx context.Context, nodeID string, env prot
 	}
 }
 
+const maxBatchPeerDeltaBytes int64 = 1 << 42 // 4 TiB sanity ceiling per sampling batch
+
+func (h *Hub) isDuplicateTrafficBatch(nodeID, batchID string) bool {
+	trimmed := strings.TrimSpace(batchID)
+	if trimmed == "" {
+		return false
+	}
+	now := time.Now().UTC()
+	h.batchMu.Lock()
+	defer h.batchMu.Unlock()
+
+	nodeMap, ok := h.seenBatches[nodeID]
+	if !ok {
+		nodeMap = make(map[string]time.Time)
+		h.seenBatches[nodeID] = nodeMap
+	}
+	if seenAt, exists := nodeMap[trimmed]; exists && now.Sub(seenAt) < 30*time.Minute {
+		return true
+	}
+	if len(nodeMap) >= 256 {
+		cutoff := now.Add(-15 * time.Minute)
+		for k, ts := range nodeMap {
+			if ts.Before(cutoff) {
+				delete(nodeMap, k)
+			}
+		}
+		if len(nodeMap) >= 256 {
+			for k := range nodeMap {
+				delete(nodeMap, k)
+				break
+			}
+		}
+	}
+	nodeMap[trimmed] = now
+	return false
+}
+
 func (h *Hub) processTrafficBatch(ctx context.Context, nodeID string, batch protocol.AgentTrafficBatchPayload) {
 	if len(batch.Items) == 0 {
+		return
+	}
+	if h.isDuplicateTrafficBatch(nodeID, batch.BatchID) {
 		return
 	}
 	node, err := h.nodeRepo.FindByID(ctx, nodeID)
 	if err != nil || node == nil {
 		return
 	}
+	nodeNets, netErr := h.networkRepo.ListByNodeID(ctx, nodeID, false)
+	if netErr != nil {
+		return
+	}
+	allowedNetIDs := make(map[string]struct{}, len(nodeNets))
+	for i := range nodeNets {
+		allowedNetIDs[nodeNets[i].ID] = struct{}{}
+	}
+
 	multiplier := node.TrafficMultiplier
 	if multiplier < 0 {
 		multiplier = 1.0
@@ -362,11 +418,23 @@ func (h *Hub) processTrafficBatch(ctx context.Context, nodeID string, batch prot
 		if item.PeerID == "" {
 			continue
 		}
-		rxDelta := maxInt64(0, item.RxDeltaBytes)
-		txDelta := maxInt64(0, item.TxDeltaBytes)
+		rxDelta := clampInt64(item.RxDeltaBytes, 0, maxBatchPeerDeltaBytes)
+		txDelta := clampInt64(item.TxDeltaBytes, 0, maxBatchPeerDeltaBytes)
 
 		peer, findErr := h.peerRepo.FindByID(ctx, item.PeerID)
 		if findErr != nil || peer == nil {
+			continue
+		}
+		// Prevent cross-node peer spoofing: only accept traffic for networks hosted on this nodeID.
+		if _, hostedHere := allowedNetIDs[peer.NetworkID]; !hostedHere {
+			h.log.Warn("rejected cross-node traffic report for foreign peer",
+				slog.String("node_id", nodeID),
+				slog.String("peer_id", peer.ID),
+				slog.String("peer_network_id", peer.NetworkID),
+			)
+			continue
+		}
+		if item.PublicKey != "" && item.PublicKey != peer.PublicKey {
 			continue
 		}
 
@@ -401,11 +469,12 @@ func (h *Hub) processTrafficBatch(ctx context.Context, nodeID string, batch prot
 			liveTxBps = 0
 		}
 
+		// Always bill verified positive kernel/DERP traffic deltas regardless of client-reported disconnect flags.
 		rawSum := rxDelta + txDelta
-		if peerOnline && rawSum > 0 && multiplier > 0 {
-			billed := int64(math.Round(float64(rawSum) * multiplier))
-			if billed > 0 {
-				userMultipliedDeltas[peer.UserID] += billed
+		if rawSum > 0 && multiplier > 0 {
+			billedFloat := math.Round(float64(rawSum) * multiplier)
+			if billedFloat > 0 && billedFloat < float64(maxBatchPeerDeltaBytes*200) {
+				userMultipliedDeltas[peer.UserID] += int64(billedFloat)
 			}
 		}
 
@@ -537,18 +606,7 @@ func (h *Hub) CompileDesiredNodeState(ctx context.Context, nodeID string) (*prot
 				quotaCache[p.UserID] = quota
 			}
 
-			upKbps := 0
-			downKbps := 0
-			if quota != nil {
-				upKbps = quota.DefaultUpKbps
-				downKbps = quota.DefaultDownKbps
-			}
-			if p.RateUpKbps != nil {
-				upKbps = *p.RateUpKbps
-			}
-			if p.RateDownKbps != nil {
-				downKbps = *p.RateDownKbps
-			}
+			upKbps, downKbps := model.EffectivePeerRates(p, quota)
 
 			psk := ""
 			if p.PresharedKeyEnc != "" {
@@ -701,6 +759,16 @@ func maxInt64(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+func clampInt64(v, lo, hi int64) int64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 // ensureNetworkDERPCert loads (or lazily generates/renews) the self-signed DERP TLS keypair for a Tailscale network.

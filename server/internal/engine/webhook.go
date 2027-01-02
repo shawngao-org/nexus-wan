@@ -4,10 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
+	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nexuswan/nexuswan/packages/go-pkg/apperr"
@@ -32,15 +38,78 @@ type WebhookDispatcher struct {
 }
 
 func NewWebhookDispatcher(sysRepo *repo.SystemRepo, vault *crypto.Vault, log *slog.Logger) *WebhookDispatcher {
+	blockPrivate := strings.EqualFold(strings.TrimSpace(os.Getenv("WEBHOOK_BLOCK_PRIVATE_IPS")), "true")
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport := &http.Transport{
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("invalid webhook host:port: %w", err)
+			}
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil || len(ips) == 0 {
+				return nil, errors.New("webhook target DNS lookup failed")
+			}
+			var targetIP netip.Addr
+			for _, candidate := range ips {
+				ip := candidate.Unmap()
+				if isBlockedWebhookTargetIP(ip, blockPrivate) {
+					return nil, errors.New("webhook target IP is restricted by SSRF protection")
+				}
+				if !targetIP.IsValid() {
+					targetIP = ip
+				}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(targetIP.String(), port))
+		},
+	}
+
 	return &WebhookDispatcher{
 		sysRepo: sysRepo,
 		vault:   vault,
 		log:     log.With(slog.String("module", "webhook")),
 		httpClient: &http.Client{
-			Timeout: 8 * time.Second,
+			Timeout:   8 * time.Second,
+			Transport: transport,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 		queue: make(chan WebhookEvent, 256),
 	}
+}
+
+func isBlockedWebhookTargetIP(ip netip.Addr, blockPrivate bool) bool {
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsLoopback() || ip.IsMulticast() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return true
+	}
+	if ip.Is4() {
+		// Always block loopback, unspecified, link-local / cloud metadata IMDS (169.254.169.254 & Alibaba Cloud 100.100.100.200), and broadcast
+		if netip.MustParsePrefix("169.254.0.0/16").Contains(ip) ||
+			netip.MustParsePrefix("127.0.0.0/8").Contains(ip) ||
+			netip.MustParsePrefix("0.0.0.0/8").Contains(ip) ||
+			ip == netip.MustParseAddr("100.100.100.200") ||
+			ip == netip.MustParseAddr("255.255.255.255") {
+			return true
+		}
+		if blockPrivate && (ip.IsPrivate() ||
+			netip.MustParsePrefix("100.64.0.0/10").Contains(ip) ||
+			netip.MustParsePrefix("198.18.0.0/15").Contains(ip)) {
+			return true
+		}
+	} else if ip.Is6() && blockPrivate && ip.IsPrivate() {
+		return true
+	}
+	return false
 }
 
 func (d *WebhookDispatcher) Start(ctx context.Context) {
@@ -157,9 +226,12 @@ func (d *WebhookDispatcher) deliverOne(ctx context.Context, wh *model.WebhookEnd
 
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, errors.New("webhook HTTP delivery failed (target unreachable or blocked)")
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return resp.StatusCode, fmt.Errorf("remote endpoint returned HTTP %d", resp.StatusCode)
