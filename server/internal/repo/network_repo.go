@@ -39,6 +39,28 @@ func (r *NetworkRepo) CountByNodeID(ctx context.Context, nodeID string) (int64, 
 	return count, err
 }
 
+func (r *NetworkRepo) CountByNodeIDs(ctx context.Context, nodeIDs []string) (map[string]int64, error) {
+	out := make(map[string]int64, len(nodeIDs))
+	if len(nodeIDs) == 0 {
+		return out, nil
+	}
+	type row struct {
+		NodeID string
+		Cnt    int64
+	}
+	var rows []row
+	err := r.store.DB(ctx).
+		Model(&model.Network{}).
+		Select("node_id, COUNT(*) AS cnt").
+		Where("node_id IN ?", nodeIDs).
+		Group("node_id").
+		Scan(&rows).Error
+	for _, item := range rows {
+		out[item.NodeID] = item.Cnt
+	}
+	return out, err
+}
+
 func (r *NetworkRepo) FindByID(ctx context.Context, id string) (*model.Network, error) {
 	var net model.Network
 	err := r.store.DB(ctx).Preload("Node").First(&net, "id = ?", id).Error

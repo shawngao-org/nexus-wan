@@ -150,63 +150,44 @@ func (r *RBACRepo) DeleteGroup(ctx context.Context, groupID string) error {
 }
 
 func (r *RBACRepo) SetUserGroups(ctx context.Context, userID string, groupIDs []string) error {
-	return r.store.WithinTx(ctx, func(txCtx context.Context) error {
-		if err := r.store.DB(txCtx).Where("user_id = ?", userID).Delete(&model.UserGroupMember{}).Error; err != nil {
-			return err
-		}
-		if len(groupIDs) == 0 {
-			return nil
-		}
-		now := time.Now().UTC()
-		members := make([]model.UserGroupMember, 0, len(groupIDs))
-		seen := make(map[string]struct{}, len(groupIDs))
-		for _, gid := range groupIDs {
-			gid = strings.TrimSpace(gid)
-			if gid == "" {
-				continue
-			}
-			if _, dup := seen[gid]; dup {
-				continue
-			}
-			seen[gid] = struct{}{}
-			members = append(members, model.UserGroupMember{
-				GroupID:   gid,
-				UserID:    userID,
-				CreatedAt: now,
-			})
-		}
-		if len(members) == 0 {
-			return nil
-		}
-		return r.store.DB(txCtx).Create(&members).Error
+	return r.replaceGroupMemberships(ctx, "user_id = ?", userID, groupIDs, func(gid string, now time.Time) model.UserGroupMember {
+		return model.UserGroupMember{GroupID: gid, UserID: userID, CreatedAt: now}
 	})
 }
 
 func (r *RBACRepo) SetGroupMembers(ctx context.Context, groupID string, userIDs []string) error {
+	return r.replaceGroupMemberships(ctx, "group_id = ?", groupID, userIDs, func(uid string, now time.Time) model.UserGroupMember {
+		return model.UserGroupMember{GroupID: groupID, UserID: uid, CreatedAt: now}
+	})
+}
+
+func (r *RBACRepo) replaceGroupMemberships(
+	ctx context.Context,
+	whereClause string,
+	ownerID string,
+	targetIDs []string,
+	buildRow func(targetID string, now time.Time) model.UserGroupMember,
+) error {
 	return r.store.WithinTx(ctx, func(txCtx context.Context) error {
-		if err := r.store.DB(txCtx).Where("group_id = ?", groupID).Delete(&model.UserGroupMember{}).Error; err != nil {
+		if err := r.store.DB(txCtx).Where(whereClause, ownerID).Delete(&model.UserGroupMember{}).Error; err != nil {
 			return err
 		}
-		if len(userIDs) == 0 {
+		if len(targetIDs) == 0 {
 			return nil
 		}
 		now := time.Now().UTC()
-		members := make([]model.UserGroupMember, 0, len(userIDs))
-		seen := make(map[string]struct{}, len(userIDs))
-		for _, uid := range userIDs {
-			uid = strings.TrimSpace(uid)
-			if uid == "" {
+		members := make([]model.UserGroupMember, 0, len(targetIDs))
+		seen := make(map[string]struct{}, len(targetIDs))
+		for _, tid := range targetIDs {
+			tid = strings.TrimSpace(tid)
+			if tid == "" {
 				continue
 			}
-			if _, dup := seen[uid]; dup {
+			if _, dup := seen[tid]; dup {
 				continue
 			}
-			seen[uid] = struct{}{}
-			members = append(members, model.UserGroupMember{
-				GroupID:   groupID,
-				UserID:    uid,
-				CreatedAt: now,
-			})
+			seen[tid] = struct{}{}
+			members = append(members, buildRow(tid, now))
 		}
 		if len(members) == 0 {
 			return nil
@@ -237,7 +218,7 @@ func (r *RBACRepo) ListACLGrants(ctx context.Context, pathPrefix string, subject
 	if p := strings.TrimSpace(pathPrefix); p != "" {
 		norm := rbac.NormalizePath(p)
 		if norm != "/" {
-			q = q.Where("path = ? OR path LIKE ?", norm, norm+"/%")
+			q = q.Where("path = ? OR path LIKE ? ESCAPE '\\'", norm, EscapeLikePattern(norm)+"/%")
 		}
 	}
 	if st := strings.TrimSpace(subjectType); st != "" {
@@ -274,7 +255,11 @@ func (r *RBACRepo) DeleteACLGrant(ctx context.Context, id string) error {
 
 func (r *RBACRepo) DeleteACLGrantsByPathPrefix(ctx context.Context, basePath string) error {
 	norm := rbac.NormalizePath(basePath)
-	return r.store.DB(ctx).Where("path = ? OR path LIKE ?", norm, norm+"/%").Delete(&model.ACLGrant{}).Error
+	return r.store.DB(ctx).Where("path = ? OR path LIKE ? ESCAPE '\\'", norm, EscapeLikePattern(norm)+"/%").Delete(&model.ACLGrant{}).Error
+}
+
+func (r *RBACRepo) DeleteACLGrantsBySubject(ctx context.Context, subjectType rbac.SubjectType, subjectID string) error {
+	return r.store.DB(ctx).Where("subject_type = ? AND subject_id = ?", subjectType, subjectID).Delete(&model.ACLGrant{}).Error
 }
 
 // LoadEngineSnapshot reads all roles, user-group memberships, and ACL grants for atomic rbac.Engine reload.

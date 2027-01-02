@@ -23,6 +23,7 @@ type Config struct {
 	BootstrapAdminPass string
 	PublicServerURL    string
 	CORSOrigins        []string
+	TrustedProxies     []string
 	AgentDockerImage   string
 }
 
@@ -41,6 +42,7 @@ func LoadFromEnv() (*Config, error) {
 		BootstrapAdminPass: envOrDefault("BOOTSTRAP_ADMIN_PASS", "NexusWAN@2026!"),
 		PublicServerURL:    strings.TrimRight(envOrDefault("PUBLIC_SERVER_URL", "http://localhost:8090"), "/"),
 		CORSOrigins:        splitCSV(envOrDefault("CORS_ORIGINS", "http://localhost:5173,http://localhost:1420,http://localhost:8090")),
+		TrustedProxies:     splitCSV(envOrDefault("TRUSTED_PROXIES", "127.0.0.1/32,::1/128,172.16.0.0/12")),
 		AgentDockerImage:   envOrDefault("AGENT_DOCKER_IMAGE", "ghcr.io/nexuswan/nexuswan-agent:latest"),
 	}
 
@@ -68,7 +70,7 @@ func (c *Config) Validate() error {
 	if len(c.JWTSecret) < minSecretLen {
 		return fmt.Errorf("JWT_SECRET must be at least %d characters", minSecretLen)
 	}
-	if strings.TrimSpace(c.BootstrapAdminUser) == "" || len(c.BootstrapAdminPass) < 8 {
+	if strings.TrimSpace(c.BootstrapAdminUser) == "" || (c.BootstrapAdminPass != "" && len(c.BootstrapAdminPass) < 8) {
 		return errors.New("BOOTSTRAP_ADMIN_USER must be non-empty and BOOTSTRAP_ADMIN_PASS at least 8 characters")
 	}
 	return nil

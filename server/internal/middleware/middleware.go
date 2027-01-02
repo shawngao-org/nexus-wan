@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -18,18 +19,39 @@ import (
 	"github.com/nexuswan/nexuswan/server/internal/service"
 )
 
-const actorContextKey = "nexuswan_actor"
+const (
+	actorContextKey     = "nexuswan_actor"
+	defaultMaxBodyBytes = 4 << 20 // 4 MiB JSON request limit (aligned with Nginx client_max_body_size)
+)
 
-// RequestID ensures every request carries a traceable X-Request-ID header and context attribute.
+var validRequestIDRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
+
+// RequestID ensures every request carries a traceable, sanitized X-Request-ID header and context attribute.
 func RequestID() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		reqID := strings.TrimSpace(c.GetHeader("X-Request-ID"))
-		if reqID == "" {
+		if !validRequestIDRe.MatchString(reqID) {
 			reqID = "req_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:20]
 		}
 		ctx := logger.ContextWithRequestID(c.Request.Context(), reqID)
 		c.Request = c.Request.WithContext(ctx)
 		c.Header("X-Request-ID", reqID)
+		c.Next()
+	}
+}
+
+// SecurityHeaders attaches baseline HTTP hardening headers and enforces a bounded request body size
+// on standard REST requests (excluding long-lived `/ts2021` Noise streams and WebSocket upgrades).
+func SecurityHeaders() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("X-Frame-Options", "DENY")
+		c.Header("Referrer-Policy", "no-referrer")
+		isStreamingUpgrade := c.Request.URL.Path == "/ts2021" ||
+			c.GetHeader("Upgrade") != ""
+		if c.Request.Body != nil && !isStreamingUpgrade {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, defaultMaxBodyBytes)
+		}
 		c.Next()
 	}
 }
@@ -88,14 +110,19 @@ func CORS(allowedOrigins []string) gin.HandlerFunc {
 		origin := strings.TrimRight(c.GetHeader("Origin"), "/")
 		if origin != "" {
 			_, explicitlyAllowed := originMap[origin]
-			isTauriOrigin := strings.HasPrefix(origin, "tauri://") || strings.HasPrefix(origin, "http://tauri.localhost") || strings.HasPrefix(origin, "https://tauri.localhost")
-			if allowAll || explicitlyAllowed || isTauriOrigin {
+			isTauriOrigin := origin == "tauri://localhost" || origin == "http://tauri.localhost" || origin == "https://tauri.localhost"
+			if explicitlyAllowed || isTauriOrigin {
 				c.Header("Access-Control-Allow-Origin", origin)
 				c.Header("Access-Control-Allow-Credentials", "true")
 				c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 				c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-ID, X-Device-Token, X-Node-ID")
 				c.Header("Access-Control-Expose-Headers", "X-Request-ID")
 				c.Header("Vary", "Origin")
+			} else if allowAll {
+				c.Header("Access-Control-Allow-Origin", "*")
+				c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+				c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-ID, X-Device-Token, X-Node-ID")
+				c.Header("Access-Control-Expose-Headers", "X-Request-ID")
 			}
 		}
 		if c.Request.Method == http.MethodOptions {

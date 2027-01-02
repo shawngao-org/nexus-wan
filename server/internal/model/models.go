@@ -290,6 +290,24 @@ type Peer struct {
 
 const PeerHandshakeOnlineWindow = 3 * time.Minute
 
+// EffectivePeerRates computes the effective upstream and downstream bandwidth limits (in Kbps) for a peer,
+// inheriting from UserQuota defaults whenever per-peer overrides are nil.
+func EffectivePeerRates(peer *Peer, quota *UserQuota) (upKbps, downKbps int) {
+	if quota != nil {
+		upKbps = quota.DefaultUpKbps
+		downKbps = quota.DefaultDownKbps
+	}
+	if peer != nil {
+		if peer.RateUpKbps != nil {
+			upKbps = *peer.RateUpKbps
+		}
+		if peer.RateDownKbps != nil {
+			downKbps = *peer.RateDownKbps
+		}
+	}
+	return upKbps, downKbps
+}
+
 // IsPeerOnline determines whether a peer currently has an active WireGuard tunnel session,
 // accounting for both cryptographic handshake freshness and explicit client disconnect signals.
 func IsPeerOnline(p *Peer) bool {

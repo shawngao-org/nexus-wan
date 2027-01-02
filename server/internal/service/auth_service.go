@@ -90,6 +90,15 @@ func NewAuthService(
 
 // Bootstrap seeds built-in Proxmox VE roles, creates initial superadmin if DB is empty, and warms up the RBAC engine.
 func (s *AuthService) Bootstrap(ctx context.Context) error {
+	if s.cfg.IsProduction() {
+		if strings.HasPrefix(strings.ToLower(s.cfg.MasterKey), "change_me") {
+			s.log.Warn("SECURITY NOTICE: APP_MASTER_KEY is using the default placeholder value; customize APP_MASTER_KEY in .env before storing sensitive keys in new production deployments")
+		}
+		if strings.HasPrefix(strings.ToLower(s.cfg.JWTSecret), "change_me") {
+			s.log.Warn("SECURITY NOTICE: JWT_SECRET is using the default placeholder value; customize JWT_SECRET in .env for production deployments")
+		}
+	}
+
 	if err := s.rbacRepo.UpsertBuiltinRoles(ctx, rbac.BuiltinRoleDefinitions()); err != nil {
 		return fmt.Errorf("seed builtin roles: %w", err)
 	}
@@ -100,7 +109,17 @@ func (s *AuthService) Bootstrap(ctx context.Context) error {
 	}
 
 	if userCount == 0 {
-		passHash, err := crypto.HashPassword(s.cfg.BootstrapAdminPass)
+		rawBootPass := strings.TrimSpace(s.cfg.BootstrapAdminPass)
+		generatedRandom := false
+		if rawBootPass == "" {
+			rndTok, genErr := crypto.GeneratePlainRandomToken("NxwAdmin!", 16)
+			if genErr != nil {
+				return fmt.Errorf("generate bootstrap admin password: %w", genErr)
+			}
+			rawBootPass = rndTok
+			generatedRandom = true
+		}
+		passHash, err := crypto.HashPassword(rawBootPass)
 		if err != nil {
 			return fmt.Errorf("hash bootstrap admin password: %w", err)
 		}
@@ -131,7 +150,20 @@ func (s *AuthService) Bootstrap(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("create bootstrap superadmin: %w", err)
 		}
-		s.log.Info("bootstrapped initial superadmin account", slog.String("username", admin.Username))
+		if generatedRandom {
+			s.log.Warn("BOOTSTRAP_ADMIN_PASS was empty; generated one-time initial superadmin password",
+				slog.String("username", admin.Username),
+				slog.String("initial_password", rawBootPass),
+			)
+		} else {
+			if s.cfg.IsProduction() && rawBootPass == "NexusWAN@2026!" {
+				s.log.Warn("bootstrapped initial superadmin with default password; please change it immediately after signing in",
+					slog.String("username", admin.Username),
+				)
+			} else {
+				s.log.Info("bootstrapped initial superadmin account", slog.String("username", admin.Username))
+			}
+		}
 	}
 
 	return s.ReloadRBACEngine(ctx)
@@ -152,23 +184,32 @@ func (s *AuthService) RefreshSession(ctx context.Context, rawRefreshToken, clien
 		return nil, apperr.Unauthorized("缺少刷新凭证，请重新登录")
 	}
 	hash := s.vault.HashToken(trimmed)
-	sess, err := s.userRepo.FindRefreshSessionByHash(ctx, hash)
-	if err != nil {
-		return nil, apperr.Internal("查询会话失败", err)
-	}
 	now := time.Now().UTC()
-	if sess == nil || sess.RevokedAt != nil || !sess.ExpiresAt.After(now) {
-		return nil, apperr.Unauthorized("刷新凭证已失效或已过期，请重新登录")
-	}
 
-	user, err := s.userRepo.FindByID(ctx, sess.UserID)
-	if err != nil || user == nil || user.Status != model.UserStatusActive {
-		return nil, apperr.Unauthorized("账号不存在或已被停用")
+	var result *AuthTokensResult
+	err := s.store.WithinTx(ctx, func(txCtx context.Context) error {
+		sess, cErr := s.userRepo.ConsumeRefreshSessionAtomically(txCtx, hash, now)
+		if cErr != nil {
+			return apperr.Internal("校验会话失败", cErr)
+		}
+		if sess == nil {
+			return apperr.Unauthorized("刷新凭证已失效或已过期，请重新登录")
+		}
+		user, uErr := s.userRepo.FindByID(txCtx, sess.UserID)
+		if uErr != nil || user == nil || user.Status != model.UserStatusActive {
+			return apperr.Unauthorized("账号不存在或已被停用")
+		}
+		tokens, issErr := s.issueSessionTokens(txCtx, user, clientIP, userAgent)
+		if issErr != nil {
+			return issErr
+		}
+		result = tokens
+		return nil
+	})
+	if err != nil {
+		return nil, apperr.From(err)
 	}
-
-	// Rotate refresh token to prevent replay attacks
-	_ = s.userRepo.RevokeRefreshSession(ctx, sess.ID)
-	return s.issueSessionTokens(ctx, user, clientIP, userAgent)
+	return result, nil
 }
 
 func (s *AuthService) Logout(ctx context.Context, rawRefreshToken string) error {
@@ -322,8 +363,11 @@ type CreatedAPITokenResult struct {
 	FullSecret string         `json:"full_secret"` // "username!name=nxwt_..." returned once!
 }
 
-func (s *AuthService) ListOwnAPITokens(ctx context.Context, userID string) ([]model.APIToken, error) {
-	return s.userRepo.ListAPITokensByUser(ctx, userID)
+func (s *AuthService) ListOwnAPITokens(ctx context.Context, actor Actor) ([]model.APIToken, error) {
+	if actor.Subject.APITokenID != "" {
+		return nil, apperr.Forbidden("不允许使用 API Token 枚举账号下的其他令牌")
+	}
+	return s.userRepo.ListAPITokensByUser(ctx, actor.UserID)
 }
 
 func (s *AuthService) CreateOwnAPIToken(ctx context.Context, actor Actor, in CreateAPITokenInput) (*CreatedAPITokenResult, error) {
@@ -374,13 +418,23 @@ func (s *AuthService) CreateOwnAPIToken(ctx context.Context, actor Actor, in Cre
 }
 
 func (s *AuthService) DeleteOwnAPIToken(ctx context.Context, actor Actor, tokenID string) error {
-	deleted, err := s.userRepo.DeleteAPIToken(ctx, actor.UserID, tokenID)
+	if actor.Subject.APITokenID != "" {
+		return apperr.Forbidden("不允许使用 API Token 吊销令牌")
+	}
+	err := s.store.WithinTx(ctx, func(txCtx context.Context) error {
+		deleted, dErr := s.userRepo.DeleteAPIToken(txCtx, actor.UserID, tokenID)
+		if dErr != nil {
+			return apperr.Internal("吊销 API Token 失败", dErr)
+		}
+		if !deleted {
+			return apperr.NotFound("API Token")
+		}
+		return s.rbacRepo.DeleteACLGrantsBySubject(txCtx, rbac.SubjectToken, tokenID)
+	})
 	if err != nil {
-		return apperr.Internal("吊销 API Token 失败", err)
+		return apperr.From(err)
 	}
-	if !deleted {
-		return apperr.NotFound("API Token")
-	}
+	_ = s.ReloadRBACEngine(ctx)
 	s.audit.Record(ctx, actor, "apitoken.delete", "/access", tokenID, "吊销个人 API Token", nil)
 	return nil
 }

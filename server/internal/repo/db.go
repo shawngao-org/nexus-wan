@@ -2,6 +2,7 @@ package repo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -187,4 +188,26 @@ func Paginate[T any](query *gorm.DB, req PageRequest, orderClause string) (*Page
 			TotalPages: totalPages,
 		},
 	}, nil
+}
+
+var sqlLikeReplacer = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+// EscapeLikePattern escapes SQL LIKE wildcard characters (%, _, \) for safe prefix/substring queries with ESCAPE '\'.
+func EscapeLikePattern(s string) string {
+	return sqlLikeReplacer.Replace(s)
+}
+
+// IsUniqueViolation detects PostgreSQL (SQLSTATE 23505), SQLite, and GORM unique-constraint violations
+// so genuine DB connection/IO failures are never masked as HTTP 409 Conflict.
+func IsUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "23505") ||
+		strings.Contains(msg, "duplicate key") ||
+		strings.Contains(msg, "unique constraint")
 }

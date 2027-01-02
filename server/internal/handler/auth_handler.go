@@ -110,15 +110,7 @@ type refreshRequest struct {
 }
 
 func (h *AuthHandler) Refresh(c *gin.Context) {
-	var req refreshRequest
-	_ = c.ShouldBindJSON(&req)
-	rawToken := strings.TrimSpace(req.RefreshToken)
-	if rawToken == "" {
-		if cookieVal, err := c.Cookie(refreshCookieName); err == nil {
-			rawToken = cookieVal
-		}
-	}
-
+	rawToken := h.extractRefreshToken(c)
 	res, err := h.authSvc.RefreshSession(c.Request.Context(), rawToken, c.ClientIP(), c.Request.UserAgent())
 	if err != nil {
 		h.setRefreshCookie(c, "", -1)
@@ -130,17 +122,22 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 }
 
 func (h *AuthHandler) Logout(c *gin.Context) {
+	rawToken := h.extractRefreshToken(c)
+	_ = h.authSvc.Logout(c.Request.Context(), rawToken)
+	h.setRefreshCookie(c, "", -1)
+	response.OK(c, gin.H{"logged_out": true})
+}
+
+func (h *AuthHandler) extractRefreshToken(c *gin.Context) string {
 	var req refreshRequest
 	_ = c.ShouldBindJSON(&req)
 	rawToken := strings.TrimSpace(req.RefreshToken)
 	if rawToken == "" {
 		if cookieVal, err := c.Cookie(refreshCookieName); err == nil {
-			rawToken = cookieVal
+			rawToken = strings.TrimSpace(cookieVal)
 		}
 	}
-	_ = h.authSvc.Logout(c.Request.Context(), rawToken)
-	h.setRefreshCookie(c, "", -1)
-	response.OK(c, gin.H{"logged_out": true})
+	return rawToken
 }
 
 func (h *AuthHandler) GetMe(c *gin.Context) {
@@ -184,7 +181,7 @@ func (h *AuthHandler) ChangeMyPassword(c *gin.Context) {
 
 func (h *AuthHandler) ListMyAPITokens(c *gin.Context) {
 	actor := middleware.CurrentActor(c)
-	tokens, err := h.authSvc.ListOwnAPITokens(c.Request.Context(), actor.UserID)
+	tokens, err := h.authSvc.ListOwnAPITokens(c.Request.Context(), actor)
 	if err != nil {
 		response.Fail(c, err, h.log)
 		return

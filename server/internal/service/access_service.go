@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -81,9 +82,12 @@ type RoleUpsertInput struct {
 }
 
 func (s *AccessService) CreateRole(ctx context.Context, actor Actor, in RoleUpsertInput) (*model.Role, error) {
+	if !s.canManageCustomRoles(actor.Subject, in.Privileges) {
+		return nil, apperr.Forbidden("自定义角色属于全局权限定义，需要根路径 (/) 权限委派能力且不可超出自身持有的权限集合")
+	}
 	roleID := strings.TrimSpace(in.ID)
-	if len(roleID) < 2 || len(roleID) > 48 || strings.ContainsAny(roleID, " /\t\n") {
-		return nil, apperr.BadRequest("角色标识长度需为 2-48 字符且不含空格或斜杠")
+	if len(roleID) < 2 || len(roleID) > 48 || strings.ContainsAny(roleID, " /\t\r\n?#%") {
+		return nil, apperr.BadRequest("角色标识长度需为 2-48 字符且不含空格或特殊保留字符")
 	}
 	if err := validatePrivilegeList(in.Privileges); err != nil {
 		return nil, err
@@ -121,6 +125,11 @@ func (s *AccessService) UpdateRole(ctx context.Context, actor Actor, roleID stri
 	if role.IsBuiltin {
 		return nil, apperr.Forbidden("系统内置角色不允许修改")
 	}
+	combinedPrivs := append([]rbac.Privilege{}, role.Privileges.Data...)
+	combinedPrivs = append(combinedPrivs, in.Privileges...)
+	if !s.canManageCustomRoles(actor.Subject, combinedPrivs) {
+		return nil, apperr.Forbidden("无权修改全局自定义角色或赋予超出自身持有的权限")
+	}
 	if err := validatePrivilegeList(in.Privileges); err != nil {
 		return nil, err
 	}
@@ -142,6 +151,9 @@ func (s *AccessService) DeleteRole(ctx context.Context, actor Actor, roleID stri
 	}
 	if role.IsBuiltin {
 		return apperr.Forbidden("系统内置角色不允许删除")
+	}
+	if !s.canManageCustomRoles(actor.Subject, role.Privileges.Data) {
+		return apperr.Forbidden("无权删除该全局自定义角色")
 	}
 	refCount, err := s.rbacRepo.CountGrantsUsingRole(ctx, roleID)
 	if err != nil {
@@ -267,15 +279,47 @@ func (s *AccessService) ListACLGrants(ctx context.Context, subject rbac.Subject,
 	return s.rbacRepo.ListACLGrants(ctx, pathPrefix, subjectType, subjectID)
 }
 
+var validACLResourcePathRe = regexp.MustCompile(`^(/|(/[a-zA-Z0-9._-]+)+)$`)
+
+func (s *AccessService) canManageCustomRoles(subject rbac.Subject, privs []rbac.Privilege) bool {
+	if subject.IsSuperadmin && !subject.IsPrivSepToken {
+		return true
+	}
+	if !s.rbacEngine.Has(subject, "/", rbac.PrivAccessPermModify) {
+		return false
+	}
+	for _, p := range privs {
+		if !s.rbacEngine.Has(subject, "/", p) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *AccessService) UpsertACLGrant(ctx context.Context, actor Actor, in ACLGrantInput) (*model.ACLGrant, error) {
 	normPath := rbac.NormalizePath(in.Path)
+	if !validACLResourcePathRe.MatchString(normPath) {
+		return nil, apperr.BadRequest("资源路径格式不合法")
+	}
 	// Caller must hold Access.Permissions.Modify on the target path itself (delegated administration!)
 	if !s.rbacEngine.Has(actor.Subject, normPath, rbac.PrivAccessPermModify) {
 		return nil, apperr.Forbidden(fmt.Sprintf("缺少在资源路径 %s 上委派权限的能力 (Access.Permissions.Modify)", normPath))
 	}
 
+	subjectID := strings.TrimSpace(in.SubjectID)
+	if subjectID == "" {
+		return nil, apperr.BadRequest("subject_id 不能为空")
+	}
 	switch in.SubjectType {
-	case rbac.SubjectUser, rbac.SubjectGroup, rbac.SubjectToken:
+	case rbac.SubjectUser:
+		if u, err := s.userRepo.FindByID(ctx, subjectID); err != nil || u == nil {
+			return nil, apperr.NotFound("目标用户")
+		}
+	case rbac.SubjectGroup:
+		if g, err := s.rbacRepo.FindGroupByID(ctx, subjectID); err != nil || g == nil {
+			return nil, apperr.NotFound("目标用户组")
+		}
+	case rbac.SubjectToken:
 	default:
 		return nil, apperr.BadRequest("subject_type 必须为 user、group 或 token")
 	}
@@ -283,6 +327,16 @@ func (s *AccessService) UpsertACLGrant(ctx context.Context, actor Actor, in ACLG
 	role, err := s.rbacRepo.FindRoleByID(ctx, in.RoleID)
 	if err != nil || role == nil {
 		return nil, apperr.NotFound("角色 " + in.RoleID)
+	}
+
+	// Prevent privilege escalation: non-superadmin callers cannot delegate a role containing privileges
+	// they do not themselves hold on normPath!
+	if !(actor.Subject.IsSuperadmin && !actor.Subject.IsPrivSepToken) {
+		for _, p := range role.Privileges.Data {
+			if !s.rbacEngine.Has(actor.Subject, normPath, p) {
+				return nil, apperr.Forbidden(fmt.Sprintf("禁止越权委派：您在路径 %s 上不持有角色 %s 中的权限 (%s)", normPath, role.ID, p))
+			}
+		}
 	}
 
 	propagate := true
@@ -293,7 +347,7 @@ func (s *AccessService) UpsertACLGrant(ctx context.Context, actor Actor, in ACLG
 	grant := &model.ACLGrant{
 		Path:        normPath,
 		SubjectType: in.SubjectType,
-		SubjectID:   strings.TrimSpace(in.SubjectID),
+		SubjectID:   subjectID,
 		RoleID:      role.ID,
 		Propagate:   propagate,
 	}
@@ -313,6 +367,15 @@ func (s *AccessService) DeleteACLGrant(ctx context.Context, actor Actor, aclID s
 	}
 	if !s.rbacEngine.Has(actor.Subject, grant.Path, rbac.PrivAccessPermModify) {
 		return apperr.Forbidden("无权移除该路径上的权限记录")
+	}
+	if !(actor.Subject.IsSuperadmin && !actor.Subject.IsPrivSepToken) {
+		if role, rErr := s.rbacRepo.FindRoleByID(ctx, grant.RoleID); rErr == nil && role != nil {
+			for _, p := range role.Privileges.Data {
+				if !s.rbacEngine.Has(actor.Subject, grant.Path, p) {
+					return apperr.Forbidden("无权移除包含高于自身权限的路径委派记录")
+				}
+			}
+		}
 	}
 	if err := s.rbacRepo.DeleteACLGrant(ctx, aclID); err != nil {
 		return apperr.Internal("移除路径权限失败", err)
@@ -357,11 +420,33 @@ func (s *AccessService) ListUsers(ctx context.Context, keyword string, pageReq r
 	if err != nil {
 		return nil, apperr.Internal("查询用户列表失败", err)
 	}
+	userIDs := make([]string, len(rawPage.Items))
+	for i := range rawPage.Items {
+		userIDs[i] = rawPage.Items[i].ID
+	}
+	devCounts, _ := s.peerRepo.CountByUserIDs(ctx, userIDs)
+	pkCounts, _ := s.userRepo.CountPasskeysByUserIDs(ctx, userIDs)
+
 	summaries := make([]UserSummary, len(rawPage.Items))
 	for i := range rawPage.Items {
 		u := &rawPage.Items[i]
-		sum, _ := s.authSvc.buildUserSummary(ctx, u)
-		summaries[i] = *sum
+		groups := u.Groups
+		if groups == nil {
+			groups = []model.UserGroup{}
+		}
+		summaries[i] = UserSummary{
+			ID:           u.ID,
+			Username:     u.Username,
+			IsSuperadmin: u.IsSuperadmin,
+			Status:       u.Status,
+			MFAEnabled:   u.MFAEnabled,
+			PasskeyCount: pkCounts[u.ID],
+			DeviceCount:  devCounts[u.ID],
+			Quota:        u.Quota,
+			Groups:       groups,
+			LastLoginAt:  u.LastLoginAt,
+			CreatedAt:    u.CreatedAt,
+		}
 	}
 	return &repo.PageResult[UserSummary]{
 		Items:      summaries,
@@ -455,15 +540,21 @@ func (s *AccessService) UpdateUser(ctx context.Context, actor Actor, userID stri
 	if err != nil || user == nil {
 		return nil, apperr.NotFound("用户")
 	}
+	if user.IsSuperadmin && !(actor.Subject.IsSuperadmin && !actor.Subject.IsPrivSepToken) {
+		return nil, apperr.Forbidden("非根超级管理员禁止修改超级管理员账号")
+	}
 	if user.IsSuperadmin && in.Status != nil && *in.Status != model.UserStatusActive {
 		return nil, apperr.Forbidden("禁止停用根超级管理员账号")
 	}
 
 	statusChangedToDisabled := false
+	statusChangedToActive := false
+	passwordChanged := false
 	if in.Status != nil {
 		switch *in.Status {
 		case model.UserStatusActive, model.UserStatusDisabled:
 			statusChangedToDisabled = (*in.Status == model.UserStatusDisabled && user.Status != model.UserStatusDisabled)
+			statusChangedToActive = (*in.Status == model.UserStatusActive && user.Status == model.UserStatusDisabled)
 			user.Status = *in.Status
 		default:
 			return nil, apperr.BadRequest("无效的用户状态")
@@ -475,9 +566,10 @@ func (s *AccessService) UpdateUser(ctx context.Context, actor Actor, userID stri
 		}
 		hash, hErr := crypto.HashPassword(*in.NewPassword)
 		if hErr != nil {
-			return nil, apperr.Internal("密码哈希失败", hErr)
+			return nil, apperr.BadRequest("密码格式不合法: " + hErr.Error())
 		}
 		user.PasswordHash = hash
+		passwordChanged = true
 	}
 	if in.ResetMFA {
 		user.MFAEnabled = false
@@ -496,9 +588,13 @@ func (s *AccessService) UpdateUser(ctx context.Context, actor Actor, userID stri
 				return err
 			}
 		}
-		if statusChangedToDisabled {
+		if statusChangedToDisabled || passwordChanged || in.ResetMFA {
 			_ = s.userRepo.RevokeAllUserSessions(txCtx, user.ID)
-			_, _ = s.peerRepo.TransitionUserPeersStatus(txCtx, user.ID, model.PeerStatusActive, model.PeerStatusDisabled)
+		}
+		if statusChangedToDisabled {
+			_, _ = s.peerRepo.DisableAllUserPeers(txCtx, user.ID)
+		} else if statusChangedToActive {
+			_, _ = s.peerRepo.TransitionUserPeersStatus(txCtx, user.ID, model.PeerStatusDisabled, model.PeerStatusActive)
 		}
 		return nil
 	})
@@ -506,6 +602,11 @@ func (s *AccessService) UpdateUser(ctx context.Context, actor Actor, userID stri
 		return nil, apperr.Internal("更新用户失败", err)
 	}
 
+	if statusChangedToActive {
+		if q, qErr := s.userRepo.GetQuota(ctx, user.ID); qErr == nil && q != nil {
+			s.reconcileUserSuspensionState(ctx, q)
+		}
+	}
 	_ = s.authSvc.ReloadRBACEngine(ctx)
 	s.resyncUserNodes(ctx, user.ID)
 	s.audit.Record(ctx, actor, "user.update", "/access", user.ID, "更新用户 "+user.Username, nil)
@@ -515,57 +616,88 @@ func (s *AccessService) UpdateUser(ctx context.Context, actor Actor, userID stri
 }
 
 func (s *AccessService) UpdateUserQuota(ctx context.Context, actor Actor, userID string, in UpdateQuotaInput) (*model.UserQuota, error) {
-	quota, err := s.userRepo.GetQuota(ctx, userID)
-	if err != nil || quota == nil {
-		return nil, apperr.NotFound("用户配额记录")
+	targetUser, uErr := s.userRepo.FindByID(ctx, userID)
+	if uErr != nil || targetUser == nil {
+		return nil, apperr.NotFound("用户")
+	}
+	if targetUser.IsSuperadmin && !(actor.Subject.IsSuperadmin && !actor.Subject.IsPrivSepToken) {
+		return nil, apperr.Forbidden("非根超级管理员禁止修改超级管理员配额")
 	}
 
-	if in.MaxDevices != nil && *in.MaxDevices >= 0 {
-		quota.MaxDevices = *in.MaxDevices
-	}
-	if in.TrafficLimitBytes != nil && *in.TrafficLimitBytes >= 0 {
-		quota.TrafficLimitBytes = *in.TrafficLimitBytes
-	}
-	if in.DefaultUpKbps != nil && *in.DefaultUpKbps >= 0 {
-		quota.DefaultUpKbps = *in.DefaultUpKbps
-	}
-	if in.DefaultDownKbps != nil && *in.DefaultDownKbps >= 0 {
-		quota.DefaultDownKbps = *in.DefaultDownKbps
-	}
-	if in.QuotaResetAt != nil {
-		quota.QuotaResetAt = in.QuotaResetAt
-	}
-	if in.ClearExpiresAt {
-		quota.ExpiresAt = nil
-	} else if in.ExpiresAt != nil {
-		quota.ExpiresAt = in.ExpiresAt
-	}
-	quota.UpdatedAt = time.Now().UTC()
+	var updatedQuota *model.UserQuota
+	err := s.store.WithinTx(ctx, func(txCtx context.Context) error {
+		quota, qErr := s.userRepo.GetQuotaForUpdate(txCtx, userID)
+		if qErr != nil || quota == nil {
+			return apperr.NotFound("用户配额记录")
+		}
+		if in.MaxDevices != nil && *in.MaxDevices >= 0 {
+			quota.MaxDevices = *in.MaxDevices
+		}
+		if in.TrafficLimitBytes != nil && *in.TrafficLimitBytes >= 0 {
+			quota.TrafficLimitBytes = *in.TrafficLimitBytes
+		}
+		if in.DefaultUpKbps != nil && *in.DefaultUpKbps >= 0 {
+			quota.DefaultUpKbps = *in.DefaultUpKbps
+		}
+		if in.DefaultDownKbps != nil && *in.DefaultDownKbps >= 0 {
+			quota.DefaultDownKbps = *in.DefaultDownKbps
+		}
+		if in.QuotaResetAt != nil {
+			quota.QuotaResetAt = in.QuotaResetAt
+		}
+		if in.ClearExpiresAt {
+			quota.ExpiresAt = nil
+		} else if in.ExpiresAt != nil {
+			quota.ExpiresAt = in.ExpiresAt
+		}
+		quota.UpdatedAt = time.Now().UTC()
 
-	if err := s.userRepo.SaveQuota(ctx, quota); err != nil {
-		return nil, apperr.Internal("更新用户配额失败", err)
+		if err := s.userRepo.SaveQuota(txCtx, quota); err != nil {
+			return apperr.Internal("更新用户配额失败", err)
+		}
+		updatedQuota = quota
+		return nil
+	})
+	if err != nil {
+		return nil, apperr.From(err)
 	}
 
-	s.reconcileUserSuspensionState(ctx, quota)
+	s.reconcileUserSuspensionState(ctx, updatedQuota)
 	s.resyncUserNodes(ctx, userID)
 	s.audit.Record(ctx, actor, "quota.update", "/access", userID, "调整用户配额与限速策略", nil)
-	return quota, nil
+	return updatedQuota, nil
 }
 
 func (s *AccessService) ResetUserTraffic(ctx context.Context, actor Actor, userID string) (*model.UserQuota, error) {
-	quota, err := s.userRepo.GetQuota(ctx, userID)
-	if err != nil || quota == nil {
-		return nil, apperr.NotFound("用户配额记录")
+	targetUser, uErr := s.userRepo.FindByID(ctx, userID)
+	if uErr != nil || targetUser == nil {
+		return nil, apperr.NotFound("用户")
 	}
-	quota.TrafficUsedBytes = 0
-	quota.UpdatedAt = time.Now().UTC()
-	if err := s.userRepo.SaveQuota(ctx, quota); err != nil {
-		return nil, apperr.Internal("重置用户流量失败", err)
+	if targetUser.IsSuperadmin && !(actor.Subject.IsSuperadmin && !actor.Subject.IsPrivSepToken) {
+		return nil, apperr.Forbidden("非根超级管理员禁止重置超级管理员流量")
 	}
-	s.reconcileUserSuspensionState(ctx, quota)
+
+	var updatedQuota *model.UserQuota
+	err := s.store.WithinTx(ctx, func(txCtx context.Context) error {
+		quota, qErr := s.userRepo.GetQuotaForUpdate(txCtx, userID)
+		if qErr != nil || quota == nil {
+			return apperr.NotFound("用户配额记录")
+		}
+		quota.TrafficUsedBytes = 0
+		quota.UpdatedAt = time.Now().UTC()
+		if err := s.userRepo.SaveQuota(txCtx, quota); err != nil {
+			return apperr.Internal("重置用户流量失败", err)
+		}
+		updatedQuota = quota
+		return nil
+	})
+	if err != nil {
+		return nil, apperr.From(err)
+	}
+	s.reconcileUserSuspensionState(ctx, updatedQuota)
 	s.resyncUserNodes(ctx, userID)
 	s.audit.Record(ctx, actor, "quota.reset_traffic", "/access", userID, "手动清零用户周期已用流量", nil)
-	return quota, nil
+	return updatedQuota, nil
 }
 
 // --- Redeem Codes ---
@@ -649,6 +781,9 @@ func (s *AccessService) DeleteRedeemCode(ctx context.Context, actor Actor, codeI
 }
 
 func (s *AccessService) RedeemCodeForSelf(ctx context.Context, actor Actor, rawCode string) (*model.UserQuota, error) {
+	if actor.Subject.APITokenID != "" {
+		return nil, apperr.Forbidden("不允许使用 API 令牌核销兑换码")
+	}
 	norm := crypto.NormalizeRedeemCode(rawCode)
 	if len(norm) < 8 {
 		return nil, apperr.RedeemInvalid("兑换码格式无效")
@@ -739,6 +874,9 @@ func (s *AccessService) RedeemCodeForSelf(ctx context.Context, actor Actor, rawC
 // --- Internal DRY Helpers ---
 
 func (s *AccessService) reconcileUserSuspensionState(ctx context.Context, quota *model.UserQuota) {
+	if owner, err := s.userRepo.FindByID(ctx, quota.UserID); err != nil || owner == nil || owner.Status != model.UserStatusActive {
+		return
+	}
 	now := time.Now().UTC()
 	notExpired := quota.ExpiresAt == nil || quota.ExpiresAt.After(now)
 	underTraffic := quota.TrafficLimitBytes == 0 || quota.TrafficUsedBytes < quota.TrafficLimitBytes

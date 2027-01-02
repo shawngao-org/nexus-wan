@@ -61,8 +61,8 @@ func (r *PeerRepo) ListByNetworkPaginated(ctx context.Context, networkID string,
 		q = q.Where("user_id = ?", ownerUserID)
 	}
 	if kw := strings.TrimSpace(keyword); kw != "" {
-		pattern := "%" + strings.ToLower(kw) + "%"
-		q = q.Where("LOWER(name) LIKE ? OR LOWER(assigned_ipv4) LIKE ?", pattern, pattern)
+		pattern := "%" + EscapeLikePattern(strings.ToLower(kw)) + "%"
+		q = q.Where("LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(assigned_ipv4) LIKE ? ESCAPE '\\'", pattern, pattern)
 	}
 	return Paginate[model.Peer](q, req, "created_at DESC")
 }
@@ -92,6 +92,38 @@ func (r *PeerRepo) CountByUserID(ctx context.Context, userID string) (int64, err
 	var count int64
 	err := r.store.DB(ctx).Model(&model.Peer{}).Where("user_id = ?", userID).Count(&count).Error
 	return count, err
+}
+
+func (r *PeerRepo) CountByUserIDs(ctx context.Context, userIDs []string) (map[string]int64, error) {
+	out := make(map[string]int64, len(userIDs))
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+	type row struct {
+		UserID string
+		Cnt    int64
+	}
+	var rows []row
+	err := r.store.DB(ctx).
+		Model(&model.Peer{}).
+		Select("user_id, COUNT(*) AS cnt").
+		Where("user_id IN ?", userIDs).
+		Group("user_id").
+		Scan(&rows).Error
+	for _, item := range rows {
+		out[item.UserID] = item.Cnt
+	}
+	return out, err
+}
+
+func (r *PeerRepo) ListAllLightForStats(ctx context.Context, networkIDs []string) ([]model.Peer, error) {
+	q := r.store.DB(ctx).Select("id", "network_id", "status", "last_handshake_at", "disconnected_at")
+	if len(networkIDs) > 0 {
+		q = q.Where("network_id IN ?", networkIDs)
+	}
+	var peers []model.Peer
+	err := q.Find(&peers).Error
+	return peers, err
 }
 
 func (r *PeerRepo) ListUsedAllocations(ctx context.Context, networkID string) (usedIPs []string, usedMinors []int, err error) {
@@ -155,6 +187,27 @@ func (r *PeerRepo) TransitionUserPeersStatus(ctx context.Context, userID string,
 		Where("user_id = ? AND status = ?", userID, fromStatus).
 		Updates(map[string]any{
 			"status":         toStatus,
+			"config_version": gorm.Expr("config_version + 1"),
+			"updated_at":     time.Now().UTC(),
+		}).Error
+	return affected, err
+}
+
+// DisableAllUserPeers transitions every non-disabled peer owned by userID (including active, suspended_quota,
+// and suspended_expired) into PeerStatusDisabled so monthly quota resets never resurrect disabled users' peers.
+func (r *PeerRepo) DisableAllUserPeers(ctx context.Context, userID string) ([]model.Peer, error) {
+	var affected []model.Peer
+	if err := r.store.DB(ctx).Where("user_id = ? AND status <> ?", userID, model.PeerStatusDisabled).Find(&affected).Error; err != nil {
+		return nil, err
+	}
+	if len(affected) == 0 {
+		return nil, nil
+	}
+	err := r.store.DB(ctx).
+		Model(&model.Peer{}).
+		Where("user_id = ? AND status <> ?", userID, model.PeerStatusDisabled).
+		Updates(map[string]any{
+			"status":         model.PeerStatusDisabled,
 			"config_version": gorm.Expr("config_version + 1"),
 			"updated_at":     time.Now().UTC(),
 		}).Error

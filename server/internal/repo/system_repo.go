@@ -130,13 +130,13 @@ func (r *SystemRepo) CreateAuditLog(ctx context.Context, entry *model.AuditLog) 
 func (r *SystemRepo) ListAuditLogs(ctx context.Context, filter AuditFilter, req PageRequest) (*PageResult[model.AuditLog], error) {
 	q := r.store.DB(ctx).Model(&model.AuditLog{})
 	if actor := strings.TrimSpace(filter.ActorUsername); actor != "" {
-		q = q.Where("LOWER(actor_username) LIKE ?", "%"+strings.ToLower(actor)+"%")
+		q = q.Where("LOWER(actor_username) LIKE ? ESCAPE '\\'", "%"+EscapeLikePattern(strings.ToLower(actor))+"%")
 	}
 	if act := strings.TrimSpace(filter.Action); act != "" {
 		q = q.Where("action = ?", act)
 	}
 	if rp := strings.TrimSpace(filter.ResourcePath); rp != "" {
-		q = q.Where("resource_path LIKE ?", rp+"%")
+		q = q.Where("resource_path LIKE ? ESCAPE '\\'", EscapeLikePattern(rp)+"%")
 	}
 	if filter.Since != nil {
 		q = q.Where("created_at >= ?", *filter.Since)

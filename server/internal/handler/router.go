@@ -30,8 +30,13 @@ func NewRouter(d RouterDeps) *gin.Engine {
 		gin.SetMode(gin.ReleaseMode)
 	}
 	r := gin.New()
+	if err := r.SetTrustedProxies(d.Cfg.TrustedProxies); err != nil && d.Log != nil {
+		d.Log.Warn("failed to configure Gin trusted proxies; defaulting to no trusted proxies", slog.Any("error", err))
+		_ = r.SetTrustedProxies(nil)
+	}
 	r.Use(
 		middleware.RequestID(),
+		middleware.SecurityHeaders(),
 		middleware.PanicRecovery(d.Log),
 		middleware.AccessLog(d.Log),
 		middleware.CORS(d.Cfg.CORSOrigins),

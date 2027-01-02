@@ -59,7 +59,7 @@ func (r *UserRepo) FindByUsername(ctx context.Context, username string) (*model.
 func (r *UserRepo) ListUsers(ctx context.Context, keyword string, req PageRequest) (*PageResult[model.User], error) {
 	q := r.store.DB(ctx).Model(&model.User{}).Preload("Quota").Preload("Groups")
 	if kw := strings.TrimSpace(keyword); kw != "" {
-		q = q.Where("LOWER(username) LIKE ?", "%"+strings.ToLower(kw)+"%")
+		q = q.Where("LOWER(username) LIKE ? ESCAPE '\\'", "%"+EscapeLikePattern(strings.ToLower(kw))+"%")
 	}
 	return Paginate[model.User](q, req, "created_at DESC")
 }
@@ -102,6 +102,20 @@ func (r *UserRepo) GetQuota(ctx context.Context, userID string) (*model.UserQuot
 
 func (r *UserRepo) SaveQuota(ctx context.Context, q *model.UserQuota) error {
 	return r.store.DB(ctx).Save(q).Error
+}
+
+// ResetPeriodicQuotaAtomically resets traffic_used_bytes to 0 and advances quota_reset_at without overwriting
+// concurrent MaxDevices, TrafficLimitBytes, DefaultUpKbps/DownKbps, or ExpiresAt changes.
+func (r *UserRepo) ResetPeriodicQuotaAtomically(ctx context.Context, userID string, nextReset, now time.Time) (bool, error) {
+	res := r.store.DB(ctx).
+		Model(&model.UserQuota{}).
+		Where("user_id = ? AND quota_reset_at IS NOT NULL AND quota_reset_at <= ?", userID, now).
+		Updates(map[string]any{
+			"traffic_used_bytes": 0,
+			"quota_reset_at":     nextReset,
+			"updated_at":         now,
+		})
+	return res.RowsAffected > 0, res.Error
 }
 
 func (r *UserRepo) AddUserTrafficUsed(ctx context.Context, userID string, deltaBytes int64) (*model.UserQuota, error) {
@@ -147,6 +161,33 @@ func (r *UserRepo) FindRefreshSessionByHash(ctx context.Context, tokenHash strin
 func (r *UserRepo) RevokeRefreshSession(ctx context.Context, sessionID string) error {
 	now := time.Now().UTC()
 	return r.store.DB(ctx).Model(&model.RefreshSession{}).Where("id = ?", sessionID).Update("revoked_at", now).Error
+}
+
+// ConsumeRefreshSessionAtomically locks and revokes an active, unrevoked, unexpired refresh session in one transaction-safe step,
+// preventing concurrent refresh token double-spend (TOCTOU).
+func (r *UserRepo) ConsumeRefreshSessionAtomically(ctx context.Context, tokenHash string, now time.Time) (*model.RefreshSession, error) {
+	var sess model.RefreshSession
+	err := r.store.DB(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).First(&sess, "token_hash = ?", tokenHash).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if sess.RevokedAt != nil || !sess.ExpiresAt.After(now) {
+		return nil, nil
+	}
+	res := r.store.DB(ctx).
+		Model(&model.RefreshSession{}).
+		Where("id = ? AND revoked_at IS NULL", sess.ID).
+		Update("revoked_at", now)
+	if res.Error != nil {
+		return nil, res.Error
+	}
+	if res.RowsAffected != 1 {
+		return nil, nil
+	}
+	return &sess, nil
 }
 
 func (r *UserRepo) RevokeAllUserSessions(ctx context.Context, userID string) error {
@@ -195,6 +236,28 @@ func (r *UserRepo) CountPasskeysByUser(ctx context.Context, userID string) (int6
 	var count int64
 	err := r.store.DB(ctx).Model(&model.PasskeyCredential{}).Where("user_id = ?", userID).Count(&count).Error
 	return count, err
+}
+
+func (r *UserRepo) CountPasskeysByUserIDs(ctx context.Context, userIDs []string) (map[string]int64, error) {
+	out := make(map[string]int64, len(userIDs))
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+	type row struct {
+		UserID string
+		Cnt    int64
+	}
+	var rows []row
+	err := r.store.DB(ctx).
+		Model(&model.PasskeyCredential{}).
+		Select("user_id, COUNT(*) AS cnt").
+		Where("user_id IN ?", userIDs).
+		Group("user_id").
+		Scan(&rows).Error
+	for _, item := range rows {
+		out[item.UserID] = item.Cnt
+	}
+	return out, err
 }
 
 func (r *UserRepo) ListPasskeysByUser(ctx context.Context, userID string) ([]model.PasskeyCredential, error) {

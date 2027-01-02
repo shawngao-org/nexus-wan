@@ -8,6 +8,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/nexuswan/nexuswan/packages/go-pkg/apperr"
+	"github.com/nexuswan/nexuswan/packages/go-pkg/protocol"
 	"github.com/nexuswan/nexuswan/server/internal/middleware"
 	"github.com/nexuswan/nexuswan/server/internal/repo"
 	"github.com/nexuswan/nexuswan/server/internal/response"
@@ -482,6 +483,7 @@ func (h *AccessSystemHandler) Healthz(c *gin.Context) {
 	response.OK(c, gin.H{
 		"status":  "healthy",
 		"service": "nexuswan-server",
+		"version": protocol.BuildVersion,
 		"time":    time.Now().UTC().Format(time.RFC3339),
 	})
 }

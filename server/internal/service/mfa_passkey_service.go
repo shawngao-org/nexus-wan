@@ -20,6 +20,7 @@ const (
 	mfaTicketTTL        = 5 * time.Minute
 	mfaMaxAttempts      = 5
 	webauthnCeremonyTTL = 5 * time.Minute
+	maxEphemeralTickets = 4096
 )
 
 // ============================================================================
@@ -52,6 +53,12 @@ func (st *mfaTicketStore) Issue(userID string) (string, error) {
 	for k, v := range st.tickets {
 		if !v.ExpiresAt.After(now) {
 			delete(st.tickets, k)
+		}
+	}
+	if len(st.tickets) >= maxEphemeralTickets {
+		for k := range st.tickets {
+			delete(st.tickets, k)
+			break
 		}
 	}
 	st.tickets[tok] = &mfaTicketEntry{
@@ -122,6 +129,12 @@ func (ws *webauthnCeremonyStore) Create(purpose, userID, challenge, rpID, origin
 			delete(ws.items, k)
 		}
 	}
+	if len(ws.items) >= maxEphemeralTickets {
+		for k := range ws.items {
+			delete(ws.items, k)
+			break
+		}
+	}
 	ws.items[id] = webauthnCeremony{
 		Purpose:   purpose,
 		UserID:    userID,
@@ -167,6 +180,7 @@ func (s *AuthService) LoginAttempt(
 		return nil, apperr.Internal("查询用户失败", err)
 	}
 	if user == nil {
+		crypto.DummyVerifyPassword(password)
 		return nil, apperr.InvalidCredentials()
 	}
 	ok, err := crypto.VerifyPassword(password, user.PasswordHash)
@@ -779,10 +793,14 @@ func (s *AuthService) BeginPasskeyLogin(ctx context.Context, username, rpID, ori
 
 	var targetUserID string
 	var allowCreds []WebAuthnCredentialDescriptor
+	userVerification := "preferred"
 
 	if trimmedUser := strings.TrimSpace(username); trimmedUser != "" {
 		if user, _ := s.userRepo.FindByUsername(ctx, trimmedUser); user != nil && user.Status == model.UserStatusActive {
 			targetUserID = user.ID
+			if user.MFAEnabled {
+				userVerification = "required"
+			}
 			creds, _ := s.userRepo.ListPasskeysByUser(ctx, user.ID)
 			for _, c := range creds {
 				if strings.EqualFold(c.RPID, rpID) {
@@ -805,7 +823,7 @@ func (s *AuthService) BeginPasskeyLogin(ctx context.Context, username, rpID, ori
 		"challenge":        challenge,
 		"rpId":             rpID,
 		"timeout":          60000,
-		"userVerification": "preferred",
+		"userVerification": userVerification,
 	}
 	if len(allowCreds) > 0 {
 		pubKeyOpts["allowCredentials"] = allowCreds
@@ -845,6 +863,13 @@ func (s *AuthService) FinishPasskeyLogin(
 		return nil, apperr.Unauthorized("所选通行密钥不属于当前输入的用户名")
 	}
 
+	if uh := strings.TrimSpace(in.Credential.Response.UserHandle); uh != "" {
+		uhBytes, uhErr := crypto.DecodeBase64URL(uh)
+		if uhErr != nil || string(uhBytes) != cred.UserID {
+			return nil, apperr.Unauthorized("通行密钥用户标识校验不匹配")
+		}
+	}
+
 	user, err := s.userRepo.FindByID(ctx, cred.UserID)
 	if err != nil || user == nil {
 		return nil, apperr.Unauthorized("通行密钥关联账号不存在")
@@ -877,6 +902,9 @@ func (s *AuthService) FinishPasskeyLogin(
 	)
 	if err != nil {
 		return nil, apperr.Unauthorized("通行密钥加密签名校验失败")
+	}
+	if user.MFAEnabled && !assertion.UserVerified {
+		return nil, apperr.Unauthorized("当前账号已启用两步验证，通行密钥登录必须完成生物识别或 PIN 验证 (UV)")
 	}
 
 	// Hardware authenticator clone detection per WebAuthn §7.2 Step 21
