@@ -10,7 +10,7 @@ import type {
   LANPeerDirectoryEntry,
 } from './types';
 
-export const NEXUSWAN_VERSION = '0.1.6';
+export const NEXUSWAN_VERSION = '0.2.0';
 
 export interface TunnelLiveMetrics {
   connected: boolean;

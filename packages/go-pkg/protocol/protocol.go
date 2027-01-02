@@ -16,7 +16,7 @@ const (
 )
 
 // BuildVersion is the canonical monorepo version shared by Control Plane and Edge Agent (overridable via -ldflags -X).
-var BuildVersion = "0.1.6"
+var BuildVersion = "0.2.0"
 
 // Capabilities declares which features a driver supports, driving both backend validation and frontend <CapabilityGuard>.
 type Capabilities struct {
