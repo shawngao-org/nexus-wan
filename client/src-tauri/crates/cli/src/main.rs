@@ -11,6 +11,7 @@ use nexuswan_core::ipc::{
     query_daemon_status_graceful, send_daemon_request, CliJoinLoginInput, CliJoinTokenInput,
     CliStateSnapshot, DaemonRequest, DaemonResponse, HeadlessProfileView,
 };
+use nexuswan_core::mesh_types::is_tailscale_mesh_driver;
 use nexuswan_core::net_probe::ping_ip_once;
 
 const ROOT_HELP_TEMPLATE: &str = "\
@@ -614,13 +615,10 @@ async fn run_cli(cli: Cli) -> ClientResult<()> {
                 active.config.network_name,
                 active.lan_peers.len()
             );
+            let rtt_hdr = if ping { "RTT" } else { "" };
             println!(
-                "{:<10} {:<22} {:<18} {:<10} {}",
-                "STATE",
-                "NAME",
-                "VIRTUAL IP",
-                "OS",
-                if ping { "RTT" } else { "" }
+                "{:<10} {:<22} {:<18} {:<10} {rtt_hdr}",
+                "STATE", "NAME", "VIRTUAL IP", "OS"
             );
             println!("{}", "-".repeat(if ping { 72 } else { 62 }));
             for p in &active.lan_peers {
@@ -784,7 +782,7 @@ async fn run_cli(cli: Cli) -> ClientResult<()> {
             let token = authenticate_with_mfa(&api, &resolved_user, &pwd, mfa.as_deref()).await?;
             api.redeem_code(&token, &code).await?;
             let updated_snap = match send_daemon_request(DaemonRequest::CliSync).await {
-                Ok(DaemonResponse::OkCliState(s)) => Some(s),
+                Ok(DaemonResponse::OkCliState(s)) => Some(*s),
                 _ => None,
             };
             if cli.json {
@@ -843,7 +841,7 @@ async fn fetch_cli_state(require_daemon: bool) -> ClientResult<CliStateSnapshot>
 
 fn unwrap_cli_state(resp: DaemonResponse) -> ClientResult<CliStateSnapshot> {
     match resp {
-        DaemonResponse::OkCliState(snap) => Ok(snap),
+        DaemonResponse::OkCliState(snap) => Ok(*snap),
         DaemonResponse::Error { message } => Err(ClientError::TunnelError(message)),
         _ => Err(ClientError::TunnelError("守护进程返回了未知的响应类型".into())),
     }
@@ -1065,8 +1063,7 @@ fn print_status_dashboard(snap: &CliStateSnapshot) {
             .or_else(|| p.config.interface.addresses.first().map(String::as_str))
             .unwrap_or("-");
         let iface = snap.daemon.interface_name.as_deref().unwrap_or("-");
-        let is_mesh = p.config.driver_type.eq_ignore_ascii_case("headscale")
-            || p.config.driver_type.eq_ignore_ascii_case("tailscale");
+        let is_mesh = is_tailscale_mesh_driver(&p.config.driver_type);
 
         println!(
             "当前专网 : {} [{}] (配置 v{})",
@@ -1226,6 +1223,24 @@ fn prompt_password(prompt: &str) -> ClientResult<String> {
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
+
+        struct TermiosEchoGuard {
+            fd: i32,
+            orig: libc::termios,
+            active: bool,
+        }
+
+        impl Drop for TermiosEchoGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    unsafe {
+                        libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+                    }
+                    println!();
+                }
+            }
+        }
+
         let fd = io::stdin().as_raw_fd();
         let mut orig: libc::termios = unsafe { std::mem::zeroed() };
         let has_tty = unsafe { libc::tcgetattr(fd, &mut orig) == 0 };
@@ -1236,16 +1251,14 @@ fn prompt_password(prompt: &str) -> ClientResult<String> {
                 libc::tcsetattr(fd, libc::TCSANOW, &no_echo);
             }
         }
+        let _guard = TermiosEchoGuard {
+            fd,
+            orig,
+            active: has_tty,
+        };
         let mut buf = String::new();
-        let res = io::stdin().read_line(&mut buf);
-        if has_tty {
-            unsafe {
-                libc::tcsetattr(fd, libc::TCSANOW, &orig);
-            }
-            println!();
-        }
-        res?;
-        return Ok(buf.trim_end_matches(&['\r', '\n'][..]).to_string());
+        io::stdin().read_line(&mut buf)?;
+        Ok(buf.trim_end_matches(&['\r', '\n'][..]).to_string())
     }
 
     #[cfg(not(unix))]
@@ -1303,7 +1316,7 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 }
 
 fn format_driver_badge(driver: &str) -> &'static str {
-    if driver.eq_ignore_ascii_case("headscale") || driver.eq_ignore_ascii_case("tailscale") {
+    if is_tailscale_mesh_driver(driver) {
         "TAILSCALE"
     } else if driver.eq_ignore_ascii_case("wireguard") || driver.trim().is_empty() {
         "WIREGUARD"
@@ -1332,8 +1345,8 @@ fn print_profiles_list(snap: &CliStateSnapshot) {
 
     println!("本机已保存的虚拟专网配置 (共 {} 个):", snap.profiles.len());
     println!(
-        "{:<11} {:<11} {:<18} {:<16} {}",
-        "STATE", "PROTOCOL", "NETWORK", "VIRTUAL IP", "NETWORK ID"
+        "{:<11} {:<11} {:<18} {:<16} NETWORK ID",
+        "STATE", "PROTOCOL", "NETWORK", "VIRTUAL IP"
     );
     println!("{}", "─".repeat(88));
     for p in &snap.profiles {

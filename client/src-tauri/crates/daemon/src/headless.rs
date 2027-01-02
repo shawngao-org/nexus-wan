@@ -2,8 +2,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex};
@@ -13,11 +11,15 @@ use nexuswan_core::control_api::{
     detect_host_identity, parse_enroll_input, ClientEnrollResult, ClientQuotaSnapshot,
     ClientSyncTelemetry, ClientTunnelConfig, ControlPlaneClient, LanPeerEntry,
 };
-use nexuswan_core::crypto::{generate_wireguard_keypair, LocalVault};
+use nexuswan_core::crypto::{
+    atomic_write_secret_file, generate_wireguard_keypair, load_or_create_vault_seed,
+    restrict_dir_0700, LocalVault,
+};
 use nexuswan_core::error::{ClientError, ClientResult};
 use nexuswan_core::ipc::{
     CliJoinLoginInput, CliJoinTokenInput, CliStateSnapshot, DaemonTunnelSpec, HeadlessProfileView,
 };
+use nexuswan_core::mesh_types::is_tailscale_mesh_driver;
 
 use crate::wg_engine::TunnelManager;
 
@@ -79,17 +81,13 @@ pub struct HeadlessController {
 
 impl HeadlessController {
     pub fn new(manager: Arc<TunnelManager>) -> ClientResult<Self> {
-        let dir = resolve_state_dir();
+        let dir = resolve_state_dir()?;
         std::fs::create_dir_all(&dir)?;
-        restrict_dir_perms(&dir);
+        restrict_dir_0700(&dir);
 
         let seed_path = dir.join(".vault.seed");
-        let seed = load_or_create_seed(&seed_path)?;
+        let seed = load_or_create_vault_seed(&seed_path)?;
         let (host, _) = detect_host_identity();
-        let mut composite = Vec::with_capacity(host.len() + seed.len() + 1);
-        composite.extend_from_slice(host.as_bytes());
-        composite.push(b':');
-        composite.extend_from_slice(&seed);
 
         let state_file = dir.join("headless_profiles.json");
         let initial_state = read_disk_state(&state_file).unwrap_or_default();
@@ -97,7 +95,7 @@ impl HeadlessController {
         Ok(Self {
             manager,
             state_file,
-            vault: LocalVault::new(&composite),
+            vault: LocalVault::with_legacy_host_fallback(&seed, Some(&host)),
             state: Mutex::new(initial_state),
         })
     }
@@ -160,7 +158,7 @@ impl HeadlessController {
                             let now = now_epoch_sec();
                             guard.active_profile_id.as_ref().and_then(|id| {
                                 guard.profiles.iter().find(|p| &p.profile_id == id).and_then(|p| {
-                                    let interval = p.sync_interval_sec.clamp(5, 10);
+                                    let interval = p.sync_interval_sec.clamp(5, 300);
                                     if now >= p.last_synced_epoch_sec
                                         && now.saturating_sub(p.last_synced_epoch_sec) >= interval
                                     {
@@ -384,6 +382,7 @@ impl HeadlessController {
         Ok(self.snapshot().await)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finalize_enrollment(
         &self,
         server_url: String,
@@ -433,7 +432,7 @@ impl HeadlessController {
             public_key: pub_b64,
             private_key_enc: priv_enc,
             device_token_enc: tok_enc,
-            sync_interval_sec: enroll_res.sync_interval_sec.clamp(5, 10),
+            sync_interval_sec: enroll_res.sync_interval_sec.clamp(5, 300),
             auto_connect,
             config: latest_config,
             quota_snapshot: latest_quota,
@@ -504,7 +503,7 @@ impl HeadlessController {
     }
 
     async fn sync_profile_by_id(&self, profile_id: &str, force_refresh: bool) -> ClientResult<()> {
-        let (server_url, device_token, current_ver, current_topo_hash, is_mesh_profile, auto_connect) = {
+        let (server_url, device_token, current_ver, current_topo_hash, is_mesh_profile) = {
             let guard = self.state.lock().await;
             let p = guard
                 .profiles
@@ -514,8 +513,7 @@ impl HeadlessController {
             let tok = self
                 .vault
                 .open_with_aad(&p.device_token_enc, &p.profile_id)?;
-            let is_mesh = p.config.driver_type.eq_ignore_ascii_case("headscale")
-                || p.config.driver_type.eq_ignore_ascii_case("tailscale");
+            let is_mesh = is_tailscale_mesh_driver(&p.config.driver_type);
             (
                 p.server_url.clone(),
                 tok,
@@ -526,7 +524,6 @@ impl HeadlessController {
                     p.config.topology_hash.clone()
                 },
                 is_mesh,
-                p.auto_connect,
             )
         };
 
@@ -570,7 +567,7 @@ impl HeadlessController {
             )
             .await?;
 
-        let (version_changed, next_spec, private_key, quota_status) = {
+        let (version_changed, next_spec, private_key, quota_status, latest_auto_connect) = {
             let mut guard = self.state.lock().await;
             let p = guard
                 .profiles
@@ -609,8 +606,10 @@ impl HeadlessController {
             let spec = p.config.to_public_tunnel_spec();
             let priv_key = self.vault.open_with_aad(&p.private_key_enc, &p.profile_id)?;
             let q_status = p.quota_snapshot.status.clone();
+            let cur_auto_connect = p.auto_connect
+                && guard.active_profile_id.as_deref() == Some(profile_id);
             self.persist_locked(&guard)?;
-            (changed, spec, priv_key, q_status)
+            (changed, spec, priv_key, q_status, cur_auto_connect)
         };
 
         let daemon_status = self.manager.status().await;
@@ -638,7 +637,7 @@ impl HeadlessController {
                     public: next_spec,
                 })
                 .await?;
-        } else if !daemon_status.connected && auto_connect {
+        } else if !daemon_status.connected && latest_auto_connect {
             // Automatic self-healing reconnect once quota is renewed!
             let _ = self
                 .manager
@@ -655,12 +654,7 @@ impl HeadlessController {
 
     fn persist_locked(&self, state: &HeadlessDiskState) -> ClientResult<()> {
         let json = serde_json::to_string_pretty(state)?;
-        let tmp = self.state_file.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        restrict_file_perms(&tmp);
-        std::fs::rename(&tmp, &self.state_file)?;
-        restrict_file_perms(&self.state_file);
-        Ok(())
+        atomic_write_secret_file(&self.state_file, json.as_bytes())
     }
 }
 
@@ -695,18 +689,34 @@ fn resolve_profile_id(state: &HeadlessDiskState, selector: Option<&str>) -> Clie
         })
 }
 
-fn resolve_state_dir() -> PathBuf {
+fn resolve_state_dir() -> ClientResult<PathBuf> {
     #[cfg(unix)]
     {
         let sys_dir = PathBuf::from("/var/lib/nexuswan");
         if std::fs::create_dir_all(&sys_dir).is_ok() {
-            return sys_dir;
+            restrict_dir_0700(&sys_dir);
+            return Ok(sys_dir);
         }
-        std::env::temp_dir().join("nexuswan-daemon")
+        // Never fall back to world-writable `/tmp`: use private XDG_STATE_HOME or $HOME/.local/state
+        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME") {
+            let dir = PathBuf::from(xdg).join("nexuswan-daemon");
+            std::fs::create_dir_all(&dir)?;
+            restrict_dir_0700(&dir);
+            return Ok(dir);
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let dir = PathBuf::from(home).join(".local/state/nexuswan-daemon");
+            std::fs::create_dir_all(&dir)?;
+            restrict_dir_0700(&dir);
+            return Ok(dir);
+        }
+        Err(ClientError::VaultError(
+            "无法创建特权状态目录 /var/lib/nexuswan (请以 root 权限启动 nexuswan-daemon)".into(),
+        ))
     }
     #[cfg(windows)]
     {
-        PathBuf::from(r"C:\ProgramData\NexusWAN")
+        Ok(PathBuf::from(r"C:\ProgramData\NexusWAN"))
     }
 }
 
@@ -719,43 +729,6 @@ fn read_disk_state(path: &Path) -> ClientResult<HeadlessDiskState> {
         return Ok(HeadlessDiskState::default());
     }
     Ok(serde_json::from_str(&raw)?)
-}
-
-fn load_or_create_seed(path: &Path) -> ClientResult<Vec<u8>> {
-    if path.exists() {
-        if let Ok(encoded) = std::fs::read_to_string(path) {
-            if let Ok(bytes) = BASE64.decode(encoded.trim()) {
-                if bytes.len() >= 32 {
-                    return Ok(bytes);
-                }
-            }
-        }
-    }
-    let mut seed = vec![0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut seed);
-    std::fs::write(path, BASE64.encode(&seed))?;
-    restrict_file_perms(path);
-    Ok(seed)
-}
-
-fn restrict_dir_perms(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-}
-
-fn restrict_file_perms(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 fn now_epoch_sec() -> u64 {

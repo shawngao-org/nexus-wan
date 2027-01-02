@@ -260,7 +260,7 @@ pub struct AuthDaemonEnvelope {
 pub enum DaemonResponse {
     OkStatus(DaemonStatusReport),
     OkMetrics(TunnelLiveMetrics),
-    OkCliState(CliStateSnapshot),
+    OkCliState(Box<CliStateSnapshot>),
     OkAck { message: String },
     Error { message: String },
 }

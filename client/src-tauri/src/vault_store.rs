@@ -1,14 +1,12 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use nexuswan_core::crypto::{
-    generate_wireguard_keypair, public_key_from_private, LocalVault,
+    atomic_write_secret_file, generate_wireguard_keypair, load_or_create_vault_seed,
+    public_key_from_private, restrict_dir_0700, LocalVault,
 };
 use nexuswan_core::error::{ClientError, ClientResult};
 
@@ -39,22 +37,19 @@ impl KeyVaultStore {
 
         std::fs::create_dir_all(&cfg_base)?;
         std::fs::create_dir_all(&data_base)?;
+        restrict_dir_0700(&cfg_base);
+        restrict_dir_0700(&data_base);
 
         let seed_path = data_base.join(".vault.seed");
-        let random_seed = load_or_create_seed(&seed_path)?;
+        let random_seed = load_or_create_vault_seed(&seed_path)?;
 
         let host = hostname::get()
             .map(|h| h.to_string_lossy().to_string())
             .unwrap_or_else(|_| "nexuswan-host".to_string());
 
-        let mut composite_seed = Vec::with_capacity(host.len() + random_seed.len() + 1);
-        composite_seed.extend_from_slice(host.as_bytes());
-        composite_seed.push(b':');
-        composite_seed.extend_from_slice(&random_seed);
-
         Ok(Self {
             vault_file_path: cfg_base.join("keys.vault.json"),
-            cipher: LocalVault::new(&composite_seed),
+            cipher: LocalVault::with_legacy_host_fallback(&random_seed, Some(&host)),
             lock: Mutex::new(()),
         })
     }
@@ -132,40 +127,6 @@ impl KeyVaultStore {
 
     fn write_disk_unlocked(&self, data: &VaultDiskFile) -> ClientResult<()> {
         let serialized = serde_json::to_string_pretty(data)?;
-        let tmp_path = self.vault_file_path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, serialized)?;
-        restrict_owner_only(&tmp_path);
-        std::fs::rename(&tmp_path, &self.vault_file_path)?;
-        restrict_owner_only(&self.vault_file_path);
-        Ok(())
-    }
-}
-
-fn load_or_create_seed(path: &Path) -> ClientResult<Vec<u8>> {
-    if path.exists() {
-        if let Ok(encoded) = std::fs::read_to_string(path) {
-            if let Ok(bytes) = BASE64.decode(encoded.trim()) {
-                if bytes.len() >= 32 {
-                    return Ok(bytes);
-                }
-            }
-        }
-    }
-    let mut seed = vec![0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut seed);
-    std::fs::write(path, BASE64.encode(&seed))?;
-    restrict_owner_only(path);
-    Ok(seed)
-}
-
-fn restrict_owner_only(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
+        atomic_write_secret_file(&self.vault_file_path, serialized.as_bytes())
     }
 }

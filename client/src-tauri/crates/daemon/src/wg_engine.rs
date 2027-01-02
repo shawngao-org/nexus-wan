@@ -123,16 +123,7 @@ impl TunnelManager {
         let priv_bytes = decode_key_32(&spec.private_key)?;
 
         let is_mesh = spec.public.is_tailscale_mesh();
-        let pin_endpoint_str = if is_mesh {
-            spec.public
-                .derp_relay
-                .as_ref()
-                .map(|r| r.endpoint.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(spec.public.endpoint.trim())
-        } else {
-            spec.public.endpoint.trim()
-        };
+        let pin_endpoint_str = spec.public.primary_underlay_endpoint();
         let endpoint_addr = resolve_gateway_endpoint(pin_endpoint_str).await?;
 
         let mtu = if spec.public.mtu >= 1280 && spec.public.mtu <= 1500 {
@@ -266,6 +257,7 @@ impl TunnelManager {
                 tunn_idx,
                 None,
             );
+            let allow_ipv6 = spec.public.has_ipv6_allowed_ips();
             let worker = tokio::spawn(run_dataplane_loop(
                 tunn,
                 tun_dev,
@@ -274,6 +266,7 @@ impl TunnelManager {
                 assigned_ipv4,
                 prefix_len,
                 mtu,
+                allow_ipv6,
                 routed_subnets_rx,
                 Arc::clone(&metrics),
                 stop_rx,
@@ -313,31 +306,30 @@ impl TunnelManager {
     /// - For Tailscale (`headscale`) mesh tunnels: updates `mesh_peers`, `firewall_rules`, `derp_relay`, OS routes, and DNS in-place!
     /// - For WireGuard gateway tunnels: updates OS routes & DNS in-place if core gateway keys/endpoint are unchanged.
     pub async fn hot_reload(&self, new_spec: DaemonTunnelSpec) -> ClientResult<DaemonStatusReport> {
-        let can_patch_in_place = {
-            let guard = self.active.lock().await;
-            if let Some(active) = guard.as_ref() {
-                let same_core = active.spec.profile_id == new_spec.profile_id
-                    && active.spec.private_key == new_spec.private_key
-                    && active.spec.public.is_tailscale_mesh() == new_spec.public.is_tailscale_mesh()
-                    && active.spec.public.addresses == new_spec.public.addresses
-                    && active.spec.public.mtu == new_spec.public.mtu;
+        let mut guard = self.active.lock().await;
+        let can_patch_in_place = if let Some(active) = guard.as_ref() {
+            let same_core = active.spec.profile_id == new_spec.profile_id
+                && active.spec.private_key == new_spec.private_key
+                && active.spec.public.is_tailscale_mesh() == new_spec.public.is_tailscale_mesh()
+                && active.spec.public.addresses == new_spec.public.addresses
+                && active.spec.public.mtu == new_spec.public.mtu;
 
-                if !same_core {
-                    false
-                } else if new_spec.public.is_tailscale_mesh() {
-                    true
-                } else {
-                    active.spec.public.server_public_key == new_spec.public.server_public_key
-                        && active.spec.public.preshared_key == new_spec.public.preshared_key
-                        && active.spec.public.endpoint == new_spec.public.endpoint
-                }
-            } else {
+            if !same_core {
                 false
+            } else if new_spec.public.is_tailscale_mesh() {
+                true
+            } else {
+                active.spec.public.server_public_key == new_spec.public.server_public_key
+                    && active.spec.public.preshared_key == new_spec.public.preshared_key
+                    && active.spec.public.endpoint == new_spec.public.endpoint
+                    && active.spec.public.has_ipv6_allowed_ips()
+                        == new_spec.public.has_ipv6_allowed_ips()
             }
+        } else {
+            false
         };
 
         if can_patch_in_place {
-            let mut guard = self.active.lock().await;
             if let Some(active) = guard.as_mut() {
                 if active.spec.public.allowed_ips != new_spec.public.allowed_ips
                     || active.spec.public.dns != new_spec.public.dns
@@ -366,6 +358,7 @@ impl TunnelManager {
             drop(guard);
             return Ok(self.status().await);
         }
+        drop(guard);
 
         info!("Core tunnel parameters changed; reconnecting tunnel");
         self.connect(new_spec).await
@@ -487,6 +480,10 @@ async fn run_daemon_mesh_adapter_loop(
     }
 
     let _ = mesh_handle.await;
+    let mut m = metrics.write().await;
+    m.connected = false;
+    m.rx_bps = 0;
+    m.tx_bps = 0;
 }
 
 /// High-throughput async select loop for single-gateway WireGuard tunnels.
@@ -499,6 +496,7 @@ async fn run_dataplane_loop(
     assigned_ipv4: Ipv4Addr,
     assigned_prefix: u8,
     mtu: u16,
+    allow_ipv6: bool,
     routed_subnets_rx: watch::Receiver<Arc<Vec<Ipv4Subnet>>>,
     metrics: Arc<RwLock<TunnelLiveMetrics>>,
     mut stop_rx: watch::Receiver<bool>,
@@ -603,9 +601,13 @@ async fn run_dataplane_loop(
                                 }
                             }
                             TunnResult::WriteToTunnelV6(plain_ip, _) => {
-                                gateway_addr = src_addr;
-                                if let Err(e) = tun_dev.send(plain_ip).await {
-                                    debug!(error = %e, "TUN device write failed");
+                                if allow_ipv6 {
+                                    gateway_addr = src_addr;
+                                    if let Err(e) = tun_dev.send(plain_ip).await {
+                                        debug!(error = %e, "TUN device write failed");
+                                    }
+                                } else {
+                                    debug!("Dropped unconfigured IPv6 packet on IPv4 WireGuard tunnel");
                                 }
                             }
                             TunnResult::Err(err) => {
@@ -659,4 +661,9 @@ async fn run_dataplane_loop(
             }
         }
     }
+
+    let mut m = metrics.write().await;
+    m.connected = false;
+    m.rx_bps = 0;
+    m.tx_bps = 0;
 }

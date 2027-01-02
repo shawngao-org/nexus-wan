@@ -33,7 +33,11 @@ pub fn install_system_service(authorized_uid: Option<u32>) -> ClientResult<()> {
 
     #[cfg(target_os = "macos")]
     {
-        let mut args_xml = format!("        <string>{exe_str}</string>\n");
+        let escaped_exe = exe_str
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let mut args_xml = format!("        <string>{escaped_exe}</string>\n");
         if let Some(uid) = authorized_uid {
             args_xml.push_str(&format!(
                 "        <string>--authorized-uid</string>\n        <string>{uid}</string>\n"
@@ -254,7 +258,7 @@ fn resolve_daemon_install_binary() -> ClientResult<PathBuf> {
         let dest = dest_dir.join("nexuswan-daemon");
         atomic_install_unix_executable(&current, &dest)?;
         sync_sibling_cli_binary(&current, Path::new("/usr/local/bin/nexuswan"));
-        return Ok(dest);
+        Ok(dest)
     }
 
     #[cfg(target_os = "linux")]
@@ -265,21 +269,33 @@ fn resolve_daemon_install_binary() -> ClientResult<PathBuf> {
         let dest = dest_dir.join("nexuswan-daemon");
         atomic_install_unix_executable(&current, &dest)?;
         sync_sibling_cli_binary(&current, Path::new("/usr/local/bin/nexuswan"));
-        return Ok(dest);
+        Ok(dest)
     }
 
     #[cfg(target_os = "windows")]
     {
         let dest_dir = PathBuf::from(r"C:\Program Files\NexusWAN");
-        let _ = std::fs::create_dir_all(&dest_dir);
+        std::fs::create_dir_all(&dest_dir).map_err(|e| {
+            ClientError::ServiceInstallFailed(format!(r"创建 C:\Program Files\NexusWAN 失败: {e}"))
+        })?;
         let dest = dest_dir.join("nexuswan-daemon.exe");
         if current != dest {
-            let _ = std::fs::copy(&current, &dest);
+            std::fs::copy(&current, &dest).map_err(|e| {
+                ClientError::ServiceInstallFailed(format!(
+                    r"安装守护进程至 C:\Program Files\NexusWAN 失败: {e}"
+                ))
+            })?;
+            if let Some(parent) = current.parent() {
+                for extra in ["wintun.dll", "nexuswan.exe"] {
+                    let src_extra = parent.join(extra);
+                    let dst_extra = dest_dir.join(extra);
+                    if src_extra.exists() && src_extra != dst_extra {
+                        let _ = std::fs::copy(&src_extra, &dst_extra);
+                    }
+                }
+            }
         }
-        if dest.exists() {
-            return Ok(dest);
-        }
-        Ok(current)
+        Ok(dest)
     }
 }
 

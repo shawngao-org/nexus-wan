@@ -8,6 +8,7 @@ use tokio::process::Command;
 use tracing::{info, warn};
 
 use nexuswan_core::error::{ClientError, ClientResult};
+use nexuswan_core::mesh_types::Ipv4Cidr;
 
 /// Tracks routes and DNS settings applied by `nexuswan-daemon` so they can be
 /// diff-updated during hot reload and deterministically cleaned up on disconnect.
@@ -25,27 +26,47 @@ pub struct AppliedNetworkState {
 
 /// Parses an IPv4 CIDR address like `"10.100.0.5/24"` into `(ip, netmask, prefix_len)`.
 pub fn parse_ipv4_cidr(cidr: &str) -> ClientResult<(Ipv4Addr, Ipv4Addr, u8)> {
-    let trimmed = cidr.trim();
-    let (ip_part, prefix_part) = trimmed
-        .split_once('/')
-        .unwrap_or((trimmed, "32"));
-    let ip: Ipv4Addr = ip_part
-        .parse()
-        .map_err(|_| ClientError::InvalidConfig(format!("无效的虚拟网卡 IPv4 地址: {trimmed}")))?;
-    let prefix: u8 = prefix_part
-        .parse()
-        .map_err(|_| ClientError::InvalidConfig(format!("无效的 CIDR 掩码长度: {trimmed}")))?;
-    if prefix > 32 {
+    let parsed = Ipv4Cidr::parse_strict(cidr)?;
+    Ok((parsed.ip, parsed.netmask_v4(), parsed.prefix_len))
+}
+
+fn validate_interface_name(iface: &str) -> ClientResult<()> {
+    let trimmed = iface.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+    {
         return Err(ClientError::InvalidConfig(format!(
-            "IPv4 CIDR 掩码超出范围: {trimmed}"
+            "非法的虚拟网卡名称: {iface}"
         )));
     }
-    let mask_u32 = if prefix == 0 {
-        0
-    } else {
-        (!0u32) << (32 - prefix)
-    };
-    Ok((ip, Ipv4Addr::from(mask_u32), prefix))
+    Ok(())
+}
+
+fn sanitize_dns_servers(raw_servers: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in raw_servers {
+        if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+            let canonical = ip.to_string();
+            if !out.contains(&canonical) {
+                out.push(canonical);
+            }
+        } else if !raw.trim().is_empty() {
+            warn!(dns = %raw.trim(), "Ignored non-IP DNS server entry");
+        }
+    }
+    out
+}
+
+/// Clears any stale `scutil` dynamic-store DNS state left behind if `nexuswan-daemon` was previously `SIGKILL`ed.
+pub async fn cleanup_stale_platform_dns_on_boot() {
+    #[cfg(target_os = "macos")]
+    {
+        let script = "remove State:/Network/Service/io.nexuswan.daemon/DNS\nquit\n";
+        let _ = run_scutil(script).await;
+    }
 }
 
 /// Resolves a `"host:port"` WireGuard gateway endpoint into a concrete `SocketAddr`.
@@ -153,9 +174,13 @@ fn detect_local_physical_ipv4_subnets() -> Vec<(Ipv4Addr, u8)> {
                     } else {
                         true
                     };
-                    if name_ok && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
-                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                        let mask_sin = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                    let fam =
+                        std::ptr::addr_of!((*ifa.ifa_addr).sa_family).read_unaligned() as i32;
+                    if name_ok && fam == libc::AF_INET {
+                        let sin =
+                            std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let mask_sin =
+                            std::ptr::read_unaligned(ifa.ifa_netmask as *const libc::sockaddr_in);
                         let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                         let mask_u32 = u32::from_be(mask_sin.sin_addr.s_addr);
                         let pfx = mask_u32.leading_ones() as u8;
@@ -186,6 +211,7 @@ pub async fn apply_routes_and_dns(
     allowed_ips: &[String],
     dns_servers: &[String],
 ) -> ClientResult<AppliedNetworkState> {
+    validate_interface_name(interface_name)?;
     // Ensure direct connected subnet route is reachable via utun on macOS point-to-point interfaces
     #[cfg(target_os = "macos")]
     if assigned_prefix < 32 {
@@ -221,11 +247,7 @@ pub async fn apply_routes_and_dns(
         }
     }
 
-    let clean_dns: Vec<String> = dns_servers
-        .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let clean_dns = sanitize_dns_servers(dns_servers);
     if !clean_dns.is_empty() {
         if let Err(err) = apply_platform_dns(interface_name, &clean_dns).await {
             warn!(iface = %interface_name, error = %err, "Non-fatal DNS registration warning");
@@ -302,11 +324,7 @@ pub async fn hot_update_routes_and_dns(
     }
 
     // Re-apply DNS if changed
-    let clean_dns: Vec<String> = new_dns_servers
-        .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let clean_dns = sanitize_dns_servers(new_dns_servers);
     if clean_dns != state.installed_dns {
         if clean_dns.is_empty() {
             let _ = clear_platform_dns(&state.interface_name).await;
@@ -381,9 +399,8 @@ async fn detect_default_gateway() -> Option<String> {
         for line in out.lines() {
             let trimmed = line.trim();
             if let Some(gw) = trimmed.strip_prefix("gateway:") {
-                let gw_ip = gw.trim();
-                if !gw_ip.is_empty() {
-                    return Some(gw_ip.to_string());
+                if let Ok(ip) = gw.trim().parse::<Ipv4Addr>() {
+                    return Some(ip.to_string());
                 }
             }
         }
@@ -396,7 +413,9 @@ async fn detect_default_gateway() -> Option<String> {
         let tokens: Vec<&str> = out.split_whitespace().collect();
         for win in tokens.windows(2) {
             if win[0] == "via" {
-                return Some(win[1].to_string());
+                if let Ok(ip) = win[1].parse::<Ipv4Addr>() {
+                    return Some(ip.to_string());
+                }
             }
         }
         None
@@ -414,8 +433,7 @@ async fn detect_default_gateway() -> Option<String> {
         )
         .await
         .ok()?;
-        let gw = out.trim();
-        if gw.is_empty() { None } else { Some(gw.to_string()) }
+        out.trim().parse::<Ipv4Addr>().ok().map(|ip| ip.to_string())
     }
 }
 
@@ -525,7 +543,12 @@ async fn apply_platform_dns(_iface: &str, servers: &[String]) -> ClientResult<()
     }
     #[cfg(target_os = "windows")]
     {
-        if let Some(primary) = servers.first() {
+        validate_interface_name(_iface)?;
+        let v4_servers: Vec<&String> = servers
+            .iter()
+            .filter(|s| s.parse::<Ipv4Addr>().is_ok())
+            .collect();
+        if let Some(primary) = v4_servers.first() {
             let name_arg = format!("name={_iface}");
             let addr_arg = format!("addr={primary}");
             let _ = run_cmd(
@@ -543,6 +566,24 @@ async fn apply_platform_dns(_iface: &str, servers: &[String]) -> ClientResult<()
                 ],
             )
             .await;
+            for (idx, secondary) in v4_servers.iter().skip(1).enumerate() {
+                let sec_addr = format!("addr={secondary}");
+                let idx_arg = format!("index={}", idx + 2);
+                let _ = run_cmd(
+                    "netsh",
+                    &[
+                        "interface",
+                        "ipv4",
+                        "add",
+                        "dnsservers",
+                        &name_arg,
+                        &sec_addr,
+                        &idx_arg,
+                        "validate=no",
+                    ],
+                )
+                .await;
+            }
         }
     }
     Ok(())

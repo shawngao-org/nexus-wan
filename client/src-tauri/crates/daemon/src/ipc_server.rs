@@ -1,8 +1,10 @@
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tracing::{error, info, warn};
 
+use nexuswan_core::crypto::constant_time_eq;
 use nexuswan_core::error::ClientResult;
 use nexuswan_core::ipc::{
     read_ipc_frame, write_ipc_frame, AuthDaemonEnvelope, DaemonRequest, DaemonResponse,
@@ -10,6 +12,9 @@ use nexuswan_core::ipc::{
 
 use crate::headless::HeadlessController;
 use crate::wg_engine::TunnelManager;
+
+const MAX_CONCURRENT_IPC_CLIENTS: usize = 64;
+const IPC_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Dispatches an authenticated `DaemonRequest` to `TunnelManager` (dataplane) or `HeadlessController` (CLI autonomy).
 async fn dispatch_request(
@@ -42,39 +47,39 @@ async fn dispatch_request(
         },
 
         // Headless CLI operations
-        DaemonRequest::CliState => DaemonResponse::OkCliState(headless.snapshot().await),
+        DaemonRequest::CliState => DaemonResponse::OkCliState(Box::new(headless.snapshot().await)),
         DaemonRequest::CliJoinToken(input) => match headless.join_with_token(input).await {
-            Ok(snap) => DaemonResponse::OkCliState(snap),
+            Ok(snap) => DaemonResponse::OkCliState(Box::new(snap)),
             Err(err) => DaemonResponse::Error {
                 message: err.to_string(),
             },
         },
         DaemonRequest::CliJoinLogin(input) => match headless.join_with_login(input).await {
-            Ok(snap) => DaemonResponse::OkCliState(snap),
+            Ok(snap) => DaemonResponse::OkCliState(Box::new(snap)),
             Err(err) => DaemonResponse::Error {
                 message: err.to_string(),
             },
         },
         DaemonRequest::CliUp { selector } => match headless.bring_up(selector).await {
-            Ok(snap) => DaemonResponse::OkCliState(snap),
+            Ok(snap) => DaemonResponse::OkCliState(Box::new(snap)),
             Err(err) => DaemonResponse::Error {
                 message: err.to_string(),
             },
         },
         DaemonRequest::CliDown => match headless.bring_down().await {
-            Ok(snap) => DaemonResponse::OkCliState(snap),
+            Ok(snap) => DaemonResponse::OkCliState(Box::new(snap)),
             Err(err) => DaemonResponse::Error {
                 message: err.to_string(),
             },
         },
         DaemonRequest::CliSync => match headless.sync_active_now().await {
-            Ok(snap) => DaemonResponse::OkCliState(snap),
+            Ok(snap) => DaemonResponse::OkCliState(Box::new(snap)),
             Err(err) => DaemonResponse::Error {
                 message: err.to_string(),
             },
         },
         DaemonRequest::CliLeave { selector } => match headless.leave_profile(selector).await {
-            Ok(snap) => DaemonResponse::OkCliState(snap),
+            Ok(snap) => DaemonResponse::OkCliState(Box::new(snap)),
             Err(err) => DaemonResponse::Error {
                 message: err.to_string(),
             },
@@ -90,13 +95,18 @@ async fn handle_stream<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let envelope: AuthDaemonEnvelope = match read_ipc_frame(&mut stream).await {
-        Ok(env) => env,
-        Err(err) => {
-            warn!(error = %err, "Rejected malformed or unauthorized IPC frame");
-            return;
-        }
-    };
+    let envelope: AuthDaemonEnvelope =
+        match tokio::time::timeout(IPC_READ_TIMEOUT, read_ipc_frame(&mut stream)).await {
+            Ok(Ok(env)) => env,
+            Ok(Err(err)) => {
+                warn!(error = %err, "Rejected malformed or unauthorized IPC frame");
+                return;
+            }
+            Err(_) => {
+                warn!("Timed out waiting for local IPC request frame");
+                return;
+            }
+        };
 
     if let Some(expected) = expected_secret.as_deref() {
         let provided = envelope.ipc_secret.as_deref().unwrap_or("");
@@ -113,20 +123,9 @@ async fn handle_stream<S>(
     }
 
     let response = dispatch_request(&manager, &headless, envelope.request).await;
-    if let Err(err) = write_ipc_frame(&mut stream, &response).await {
-        warn!(error = %err, "Failed writing IPC response");
+    if let Err(err) = tokio::time::timeout(IPC_READ_TIMEOUT, write_ipc_frame(&mut stream, &response)).await {
+        warn!(error = %err, "Timed out writing IPC response");
     }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 #[cfg(unix)]
@@ -147,6 +146,7 @@ pub async fn serve_ipc(
 
     let listener = UnixListener::bind(UNIX_SOCKET_PATH)?;
     std::fs::set_permissions(UNIX_SOCKET_PATH, std::fs::Permissions::from_mode(0o666))?;
+    let client_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
 
     info!(
         socket = UNIX_SOCKET_PATH,
@@ -169,7 +169,15 @@ pub async fn serve_ipc(
                                 let peer_uid = cred.uid();
                                 match authorized_uid {
                                     Some(allowed) => peer_uid == 0 || peer_uid == allowed,
-                                    None => peer_uid == 0 || peer_uid >= 500,
+                                    // Allow root (0) and interactive human accounts (including systemd-homed 60001..60513
+                                    // and enterprise LDAP/SSSD/AD UIDs >= 65536), while blocking system daemons (1..499),
+                                    // systemd DynamicUser (61184..65519), and `nobody`/`nogroup` (65534, 65535, u32::MAX - 1).
+                                    None => {
+                                        peer_uid == 0
+                                            || (peer_uid >= 500
+                                                && !(61184..=65535).contains(&peer_uid)
+                                                && peer_uid != u32::MAX - 1)
+                                    }
                                 }
                             }
                             Err(_) => false,
@@ -187,9 +195,14 @@ pub async fn serve_ipc(
                             continue;
                         }
 
+                        let Ok(permit) = Arc::clone(&client_sem).try_acquire_owned() else {
+                            warn!("Dropped excess concurrent IPC socket connection");
+                            continue;
+                        };
                         let mgr = Arc::clone(&manager);
                         let hl = Arc::clone(&headless);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             handle_stream(stream, mgr, hl, None).await;
                         });
                     }
@@ -231,7 +244,21 @@ pub async fn serve_ipc(
         generate_hex_secret()
     };
     std::fs::write(secret_path, &secret)?;
+    // Harden Windows ACL on ipc.secret using locale-independent well-known SIDs:
+    // SYSTEM (S-1-5-18): Full, Administrators (S-1-5-32-544): Full, Authenticated Users (S-1-5-11): Read
+    // (blocks Guest, Anonymous, and Low-Integrity / AppContainer sandboxes).
+    let _ = std::process::Command::new("icacls")
+        .args([
+            WINDOWS_SECRET_PATH,
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(F)",
+            "*S-1-5-32-544:(F)",
+            "*S-1-5-11:(R)",
+        ])
+        .output();
     let shared_secret = Arc::new(secret);
+    let client_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
 
     let listener = TcpListener::bind(WINDOWS_LOOPBACK_ADDR).await?;
     info!(
@@ -249,10 +276,14 @@ pub async fn serve_ipc(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
+                        let Ok(permit) = Arc::clone(&client_sem).try_acquire_owned() else {
+                            continue;
+                        };
                         let mgr = Arc::clone(&manager);
                         let hl = Arc::clone(&headless);
                         let sec = Arc::clone(&shared_secret);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             handle_stream(stream, mgr, hl, Some(sec)).await;
                         });
                     }

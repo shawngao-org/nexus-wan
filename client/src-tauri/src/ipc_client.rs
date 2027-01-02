@@ -14,13 +14,12 @@ pub async fn install_daemon_elevated() -> ClientResult<DaemonStatusReport> {
     #[cfg(target_os = "macos")]
     {
         let euid = unsafe { libc::geteuid() };
-        let escaped_bin = daemon_bin
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        let apple_script = format!(
-            "do shell script \"\\\"{escaped_bin}\\\" --install-service --authorized-uid {euid}\" with administrator privileges"
-        );
+        // POSIX single-quote the executable path so `sh` performs ZERO `$VAR` / `$(...)` / backtick expansion as root,
+        // then escape `\` and `"` for the outer AppleScript string literal.
+        let posix_single_quoted = format!("'{}'", daemon_bin.to_string_lossy().replace('\'', "'\\''"));
+        let shell_cmd = format!("{posix_single_quoted} --install-service --authorized-uid {euid}");
+        let applescript_escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+        let apple_script = format!("do shell script \"{applescript_escaped}\" with administrator privileges");
         let out = Command::new("/usr/bin/osascript")
             .args(["-e", &apple_script])
             .output()

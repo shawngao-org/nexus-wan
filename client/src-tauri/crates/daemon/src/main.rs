@@ -10,6 +10,7 @@ use tokio::sync::watch;
 use tracing::{error, info};
 
 use crate::headless::HeadlessController;
+use crate::net_routes::cleanup_stale_platform_dns_on_boot;
 use crate::service_mgr::{install_system_service, uninstall_system_service};
 use crate::wg_engine::TunnelManager;
 
@@ -122,9 +123,10 @@ async fn main() {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    // Restore saved auto-connect tunnel in background so IPC socket binds immediately
+    // Clear any stale OS DNS dynamic-store entries left behind by an unclean crash before restoring saved tunnels
     let boot_headless = Arc::clone(&headless);
     tokio::spawn(async move {
+        cleanup_stale_platform_dns_on_boot().await;
         boot_headless.restore_on_boot().await;
     });
 

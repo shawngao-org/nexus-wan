@@ -15,15 +15,19 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
 use nexuswan_core::disco_stun::{is_disco_packet, is_stun_packet};
+use nexuswan_core::mesh_types::is_forbidden_subnet_router_dst_v4;
 use nexuswan_core::net_probe::ping_ip_once;
 
 use crate::net_routes::parse_ipv4_cidr;
 
 const MAX_ACTIVE_TCP_FLOWS: usize = 2048;
 const MAX_ACTIVE_UDP_SESSIONS: usize = 2048;
+const MAX_ICMP_NAT_ENTRIES: usize = 4096;
+const MAX_FALLBACK_ICMP_PROBES: usize = 32;
 const TCP_SOCKET_BUF_BYTES: usize = 65536;
 const TCP_CHUNK_BYTES: usize = 16384;
 const UDP_IDLE_TIMEOUT_SEC: u64 = 120;
@@ -58,6 +62,9 @@ pub fn parse_routed_subnets(raw_cidrs: &[String]) -> Vec<Ipv4Subnet> {
     let mut out = Vec::new();
     for raw in raw_cidrs {
         if let Ok((ip, _, prefix)) = parse_ipv4_cidr(raw) {
+            if prefix == 0 || is_forbidden_subnet_router_dst_v4(ip) {
+                continue;
+            }
             let sub = Ipv4Subnet::from_ip_prefix(ip, prefix);
             if !out.contains(&sub) {
                 out.push(sub);
@@ -69,8 +76,8 @@ pub fn parse_routed_subnets(raw_cidrs: &[String]) -> Vec<Ipv4Subnet> {
 
 /// Fast-path packet classifier called on every decrypted IPv4 frame from BoringTun.
 /// Returns `true` when the packet targets one of this peer's advertised `routed_subnets`
-/// (excluding this peer's virtual overlay subnet), steering it into userspace L3->L4 forwarding
-/// without touching OS `ip_forward` or kernel `iptables`/`nftables`!
+/// (excluding this peer's virtual overlay subnet and loopback/link-local/IMDS/multicast/broadcast),
+/// steering it into userspace L3->L4 forwarding without touching OS `ip_forward` or kernel `iptables`/`nftables`!
 #[inline]
 pub fn should_intercept_for_subnet_router(
     pkt: &[u8],
@@ -82,7 +89,7 @@ pub fn should_intercept_for_subnet_router(
         return false;
     }
     let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
-    if dst_ip == assigned_ipv4 || dst_ip.is_multicast() || dst_ip.is_unspecified() {
+    if dst_ip == assigned_ipv4 || is_forbidden_subnet_router_dst_v4(dst_ip) {
         return false;
     }
     if assigned_prefix < 32 {
@@ -409,6 +416,15 @@ async fn run_tcp_stack_task(
                                     &to_wg_tx,
                                     &smol_now,
                                 );
+                                // If the held SYN had an invalid checksum and failed to transition out of Listen,
+                                // remove the orphaned wildcard listener immediately so it cannot claim unrelated SYNs.
+                                if active_flows.contains_key(&key)
+                                    && sockets.get::<SmolTcpSocket>(handle).state()
+                                        == SmolTcpState::Listen
+                                {
+                                    active_flows.remove(&key);
+                                    sockets.remove(handle);
+                                }
                             }
                         }
                         Ok(Err(io_err)) if io_err.kind() == ErrorKind::ConnectionRefused => {
@@ -523,9 +539,15 @@ fn handle_inbound_tcp_packet<F>(
     }
     let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
     let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+    if is_forbidden_subnet_router_dst_v4(dst_ip) {
+        return;
+    }
     let tcp = &pkt[ihl..total_len];
     let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
     let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+    if dst_port == 0 {
+        return;
+    }
     let seq_num = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
     let ack_num = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
     let flags = tcp[13];
@@ -695,8 +717,16 @@ fn drive_smoltcp_io<F>(
 // ============================================================================
 
 struct UdpSessionHandle {
+    session_id: u64,
     socket: Arc<UdpSocket>,
     last_active_sec: Arc<AtomicU64>,
+    reader_task: JoinHandle<()>,
+}
+
+impl Drop for UdpSessionHandle {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
 }
 
 async fn run_udp_nat_task(
@@ -706,10 +736,11 @@ async fn run_udp_nat_task(
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let start = Instant::now();
-    let now_sec = || start.elapsed().as_secs();
     let mut sessions: HashMap<(Ipv4Addr, u16), UdpSessionHandle> = HashMap::new();
-    let (evict_tx, mut evict_rx) = mpsc::channel::<(Ipv4Addr, u16)>(512);
+    let (evict_tx, mut evict_rx) = mpsc::channel::<((Ipv4Addr, u16), u64)>(512);
     let max_udp_payload = mtu.saturating_sub(28).max(512);
+    let recv_buf_size = (max_udp_payload + 64).min(2048);
+    let mut next_session_id: u64 = 1;
 
     loop {
         tokio::select! {
@@ -719,8 +750,14 @@ async fn run_udp_nat_task(
                 }
             }
 
-            Some(expired_key) = evict_rx.recv() => {
-                sessions.remove(&expired_key);
+            Some((expired_key, expired_id)) = evict_rx.recv() => {
+                let matches = sessions
+                    .get(&expired_key)
+                    .map(|h| h.session_id == expired_id)
+                    .unwrap_or(false);
+                if matches {
+                    sessions.remove(&expired_key);
+                }
             }
 
             maybe_pkt = udp_rx.recv() => {
@@ -731,9 +768,15 @@ async fn run_udp_nat_task(
                 }
                 let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
                 let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+                if is_forbidden_subnet_router_dst_v4(dst_ip) {
+                    continue;
+                }
                 let udp = &pkt[ihl..total_len];
                 let src_port = u16::from_be_bytes([udp[0], udp[1]]);
                 let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
+                if dst_port == 0 {
+                    continue;
+                }
                 let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
                 if udp_len < 8 || ihl + udp_len > total_len {
                     continue;
@@ -744,9 +787,10 @@ async fn run_udp_nat_task(
                     continue;
                 }
                 let key = (src_ip, src_port);
+                let cur_sec = start.elapsed().as_secs();
 
                 let sock = if let Some(existing) = sessions.get(&key) {
-                    existing.last_active_sec.store(now_sec(), Ordering::Relaxed);
+                    existing.last_active_sec.store(cur_sec, Ordering::Relaxed);
                     Arc::clone(&existing.socket)
                 } else {
                     if sessions.len() >= MAX_ACTIVE_UDP_SESSIONS {
@@ -754,6 +798,7 @@ async fn run_udp_nat_task(
                             .iter()
                             .min_by_key(|(_, v)| v.last_active_sec.load(Ordering::Relaxed))
                         {
+                            // Dropping `UdpSessionHandle` immediately aborts its background reader task!
                             sessions.remove(&oldest_k);
                         }
                     }
@@ -761,21 +806,17 @@ async fn run_udp_nat_task(
                         continue;
                     };
                     let sock = Arc::new(bound);
-                    let last_active = Arc::new(AtomicU64::new(now_sec()));
-                    sessions.insert(
-                        key,
-                        UdpSessionHandle {
-                            socket: Arc::clone(&sock),
-                            last_active_sec: Arc::clone(&last_active),
-                        },
-                    );
+                    let last_active = Arc::new(AtomicU64::new(cur_sec));
+                    let session_id = next_session_id;
+                    next_session_id = next_session_id.wrapping_add(1).max(1);
 
                     let reader_sock = Arc::clone(&sock);
+                    let reader_active = Arc::clone(&last_active);
                     let wg_tx = to_wg_tx.clone();
                     let ev_tx = evict_tx.clone();
                     let mut task_stop = stop_rx.clone();
-                    tokio::spawn(async move {
-                        let mut buf = vec![0u8; 65535];
+                    let reader_task = tokio::spawn(async move {
+                        let mut buf = vec![0u8; recv_buf_size];
                         loop {
                             tokio::select! {
                                 changed = task_stop.changed() => {
@@ -789,6 +830,7 @@ async fn run_udp_nat_task(
                                 ) => {
                                     match recv_res {
                                         Ok(Ok((n, SocketAddr::V4(remote_v4)))) if n <= max_udp_payload => {
+                                            reader_active.store(start.elapsed().as_secs(), Ordering::Relaxed);
                                             let pkt = build_udp_ipv4_packet(
                                                 *remote_v4.ip(),
                                                 remote_v4.port(),
@@ -804,8 +846,18 @@ async fn run_udp_nat_task(
                                 }
                             }
                         }
-                        let _ = ev_tx.try_send(key);
+                        let _ = ev_tx.try_send((key, session_id));
                     });
+
+                    sessions.insert(
+                        key,
+                        UdpSessionHandle {
+                            session_id,
+                            socket: Arc::clone(&sock),
+                            last_active_sec: last_active,
+                            reader_task,
+                        },
+                    );
 
                     sock
                 };
@@ -843,6 +895,7 @@ async fn run_icmp_proxy_task(
     }
 
     debug!("Raw ICMP socket unavailable; falling back to userspace ICMP probe synthesizer");
+    let probe_sem = Arc::new(Semaphore::new(MAX_FALLBACK_ICMP_PROBES));
     loop {
         tokio::select! {
             changed = stop_rx.changed() => {
@@ -855,8 +908,12 @@ async fn run_icmp_proxy_task(
                 let Some((src_ip, dst_ip, orig_id, seq, payload)) = parse_icmp_echo_request(&pkt) else {
                     continue;
                 };
+                let Ok(permit) = Arc::clone(&probe_sem).try_acquire_owned() else {
+                    continue;
+                };
                 let wg_tx = to_wg_tx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Ok(res) = ping_ip_once(&dst_ip.to_string()).await {
                         if res.reachable {
                             let reply = build_icmp_echo_reply_ipv4(dst_ip, src_ip, orig_id, seq, 63, &payload);
@@ -906,6 +963,9 @@ async fn run_unix_raw_icmp_loop(
                 let now = Instant::now();
                 if nat_table.len() > 1024 {
                     nat_table.retain(|_, v| now.duration_since(v.created_at) < Duration::from_secs(10));
+                    if nat_table.len() >= MAX_ICMP_NAT_ENTRIES {
+                        continue;
+                    }
                 }
 
                 let nat_id = next_nat_id;
@@ -949,13 +1009,14 @@ async fn run_unix_raw_icmp_loop(
                                 if n >= 28 {
                                     let raw = &recv_buf[..n];
                                     let ihl = ((raw[0] & 0x0f) as usize) * 4;
-                                    let reply_ttl = raw[8];
-                                    let from_ip = addr
-                                        .as_socket_ipv4()
-                                        .map(|s| *s.ip())
-                                        .unwrap_or_else(|| Ipv4Addr::new(raw[12], raw[13], raw[14], raw[15]));
-
-                                    if n >= ihl + 8 {
+                                    if (raw[0] >> 4) == 4 && ihl >= 20 && n >= ihl + 8 {
+                                        let reply_ttl = raw[8];
+                                        let from_ip = addr
+                                            .as_socket_ipv4()
+                                            .map(|s| *s.ip())
+                                            .unwrap_or_else(|| {
+                                                Ipv4Addr::new(raw[12], raw[13], raw[14], raw[15])
+                                            });
                                         let icmp = &raw[ihl..n];
                                         if icmp[0] == 0 && icmp[1] == 0 {
                                             let nat_id = u16::from_be_bytes([icmp[4], icmp[5]]);
@@ -1011,6 +1072,9 @@ fn parse_icmp_echo_request(pkt: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr, u16, u16, 
     }
     let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
     let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+    if is_forbidden_subnet_router_dst_v4(dst_ip) {
+        return None;
+    }
     let icmp = &pkt[ihl..total_len];
     if icmp[0] != 8 || icmp[1] != 0 {
         return None;
@@ -1029,11 +1093,11 @@ fn internet_checksum(data: &[u8]) -> u16 {
 }
 
 fn checksum_accumulate(mut sum: u32, data: &[u8]) -> u32 {
-    let mut chunks = data.chunks_exact(2);
-    for ch in &mut chunks {
-        sum += u16::from_be_bytes([ch[0], ch[1]]) as u32;
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for &ch in chunks {
+        sum += u16::from_be_bytes(ch) as u32;
     }
-    if let Some(&rem) = chunks.remainder().first() {
+    if let Some(&rem) = remainder.first() {
         sum += ((rem as u16) << 8) as u32;
     }
     sum

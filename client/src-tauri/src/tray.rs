@@ -79,7 +79,12 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                 let handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let current = query_daemon_status_graceful().await;
-                    if current.connected {
+                    let is_headless_cli_tunnel = current
+                        .active_profile_id
+                        .as_deref()
+                        .map(|id| id.starts_with("cli_"))
+                        .unwrap_or(false);
+                    if current.connected && !is_headless_cli_tunnel {
                         let _ = send_daemon_request(DaemonRequest::Disconnect).await;
                     }
                     handle.exit(0);
