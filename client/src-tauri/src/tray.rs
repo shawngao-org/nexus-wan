@@ -50,10 +50,19 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
         is_connected: AtomicBool::new(false),
     });
 
-    let tray_icon = Image::from_bytes(include_bytes!("../icons/tray.png"))?;
+    let builder = TrayIconBuilder::with_id(TRAY_ID);
+    #[cfg(target_os = "macos")]
+    let builder = {
+        let tray_icon = Image::from_bytes(include_bytes!("../icons/tray-macos-template.png"))?;
+        builder.icon_templated(tray_icon)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let builder = {
+        let tray_icon = Image::from_bytes(include_bytes!("../icons/tray.png"))?;
+        builder.icon(tray_icon)
+    };
 
-    TrayIconBuilder::with_id(TRAY_ID)
-        .icon(tray_icon)
+    builder
         .tooltip("NexusWAN · 未连接")
         .menu(&menu)
         .show_menu_on_left_click(false)
