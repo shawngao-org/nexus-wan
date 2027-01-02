@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::time::Duration;
 
 use reqwest::Client;
@@ -8,8 +9,11 @@ use url::Url;
 use crate::error::{ClientError, ClientResult};
 use crate::mesh_types::{
     default_driver_type, default_isolation_mode, default_keepalive, default_mtu,
-    CompiledFirewallRuleSpec, DerpRelaySpec, MeshPeerSpec, PublicTunnelSpec,
+    is_tailscale_mesh_driver, CompiledFirewallRuleSpec, DerpRelaySpec, MeshPeerSpec,
+    PublicTunnelSpec,
 };
+
+const MAX_API_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct ApiEnvelope<T> {
@@ -223,24 +227,64 @@ pub fn detect_host_identity() -> (String, String) {
     (device_name, device_os)
 }
 
-/// Normalizes a control-plane base URL (`"192.168.100.104:8090"` -> `"http://192.168.100.104:8090"`).
+fn should_default_to_http(raw_host_port: &str) -> bool {
+    let authority = raw_host_port.split('/').next().unwrap_or("");
+    let (host_only, port_opt) = if let Some(rest) = authority.strip_prefix('[') {
+        let (h, tail) = rest.split_once(']').unwrap_or((rest, ""));
+        let p = tail
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok());
+        (h.trim(), p)
+    } else if authority.matches(':').count() > 1 {
+        (authority.trim(), None)
+    } else if let Some((h, p_str)) = authority.split_once(':') {
+        (h.trim(), p_str.trim().parse::<u16>().ok())
+    } else {
+        (authority.trim(), None)
+    };
+
+    if port_opt == Some(443) {
+        return false;
+    }
+    if matches!(port_opt, Some(80 | 8080 | 8090)) {
+        return true;
+    }
+
+    let lower = host_only.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+        return true;
+    }
+
+    // Bare IPv4 / IPv6 literals (e.g. `192.168.100.104:8090`, `119.23.249.87:8090`) default to `http://`
+    // unless port 443 was explicitly requested, matching standard self-hosted VPS deployments.
+    host_only.parse::<IpAddr>().is_ok()
+}
+
+/// Normalizes a control-plane base URL:
+/// - Localhost and bare IPv4/IPv6 literals (`192.168.100.104:8090`, `119.23.249.87:8090`) default to `http://` (unless `:443`).
+/// - Domain names (`nw.example.com`) default to `https://` (unless `:80`/`:8080`/`:8090`).
 pub fn normalize_server_url(raw: &str) -> ClientResult<String> {
     let mut trimmed = raw.trim().trim_end_matches('/').to_string();
     if trimmed.is_empty() {
         return Err(ClientError::InvalidConfig("控制端地址不能为空".into()));
     }
     if !trimmed.contains("://") {
-        let is_local_or_ip = trimmed.starts_with("localhost")
-            || trimmed.starts_with("127.")
-            || trimmed
-                .split(':')
-                .next()
-                .map(|h| h.chars().all(|c| c.is_ascii_digit() || c == '.'))
-                .unwrap_or(false);
-        trimmed = format!("{}://{}", if is_local_or_ip { "http" } else { "https" }, trimmed);
+        let scheme = if should_default_to_http(&trimmed) {
+            "http"
+        } else {
+            "https"
+        };
+        trimmed = format!("{scheme}://{trimmed}");
     }
-    let parsed = Url::parse(&trimmed)
+    let mut parsed = Url::parse(&trimmed)
         .map_err(|e| ClientError::InvalidConfig(format!("无效的控制端 URL ({trimmed}): {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ClientError::InvalidConfig(
+            "控制端 URL 不允许内嵌账号或密码".into(),
+        ));
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
     match parsed.scheme() {
         "http" | "https" => Ok(parsed.as_str().trim_end_matches('/').to_string()),
         other => Err(ClientError::InvalidConfig(format!(
@@ -335,14 +379,26 @@ impl ControlPlaneClient {
         &self.base_url
     }
 
-    async fn parse_envelope<T: DeserializeOwned>(resp: reqwest::Response) -> ClientResult<T> {
+    async fn parse_envelope<T: DeserializeOwned>(mut resp: reqwest::Response) -> ClientResult<T> {
         let status = resp.status();
-        let body_text = resp
-            .text()
+        if let Some(len) = resp.content_length() {
+            if len > MAX_API_RESPONSE_BYTES as u64 {
+                return Err(ClientError::ApiError("服务端响应体积超出安全上限".into()));
+            }
+        }
+        let mut body_bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| ClientError::ApiError(format!("读取服务端响应失败: {e}")))?;
+            .map_err(|e| ClientError::ApiError(format!("读取服务端响应失败: {e}")))?
+        {
+            if body_bytes.len().saturating_add(chunk.len()) > MAX_API_RESPONSE_BYTES {
+                return Err(ClientError::ApiError("服务端响应体积超出安全上限".into()));
+            }
+            body_bytes.extend_from_slice(&chunk);
+        }
 
-        let env: ApiEnvelope<T> = serde_json::from_str(&body_text).map_err(|_| {
+        let env: ApiEnvelope<T> = serde_json::from_slice(&body_bytes).map_err(|_| {
             ClientError::ApiError(format!(
                 "服务端返回非 JSON 响应 (HTTP {})",
                 status.as_u16()
@@ -446,7 +502,8 @@ impl ControlPlaneClient {
         Ok(all
             .into_iter()
             .filter(|n| {
-                (n.driver_type == "wireguard" || n.driver_type == "headscale")
+                (n.driver_type.eq_ignore_ascii_case("wireguard")
+                    || is_tailscale_mesh_driver(&n.driver_type))
                     && n.status == "active"
             })
             .collect())
@@ -460,10 +517,23 @@ impl ControlPlaneClient {
         device_os: &str,
         public_key: &str,
     ) -> ClientResult<ClientEnrollResult> {
-        let url = format!("{}/api/v1/client/networks/{network_id}/register", self.base_url);
+        let clean_net_id = network_id.trim();
+        if clean_net_id.is_empty()
+            || !clean_net_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(ClientError::InvalidConfig("无效的专网 ID".into()));
+        }
+        let mut parsed = Url::parse(&self.base_url)
+            .map_err(|e| ClientError::InvalidConfig(format!("构建注册 URL 失败: {e}")))?;
+        parsed
+            .path_segments_mut()
+            .map_err(|_| ClientError::InvalidConfig("无效的控制端基础 URL".into()))?
+            .extend(["api", "v1", "client", "networks", clean_net_id, "register"]);
         let resp = self
             .http
-            .post(url)
+            .post(parsed)
             .bearer_auth(access_token)
             .json(&serde_json::json!({
                 "device_name": device_name,

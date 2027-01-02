@@ -1,7 +1,87 @@
+use std::net::Ipv4Addr;
+
 use serde::{Deserialize, Serialize};
+
+use crate::error::{ClientError, ClientResult};
 
 pub fn default_driver_type() -> String {
     "wireguard".to_string()
+}
+
+pub fn is_tailscale_mesh_driver(driver: &str) -> bool {
+    driver.eq_ignore_ascii_case("headscale") || driver.eq_ignore_ascii_case("tailscale")
+}
+
+/// Returns `true` if `ip` is loopback, link-local (including `169.254.169.254` cloud IMDS),
+/// `0.0.0.0/8`, multicast, or broadcast, and therefore must never be forwarded by a LAN Subnet Router.
+#[inline]
+pub fn is_forbidden_subnet_router_dst_v4(ip: Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || oct[0] == 0
+        || (oct[0] == 169 && oct[1] == 254)
+}
+
+/// Shared parsed IPv4 CIDR representation used across routing, firewall, and subnet router modules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv4Cidr {
+    pub ip: Ipv4Addr,
+    pub network: u32,
+    pub mask: u32,
+    pub prefix_len: u8,
+}
+
+impl Ipv4Cidr {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains(':') {
+            return None;
+        }
+        let (ip_str, pfx_len) = match trimmed.split_once('/') {
+            Some((ip_part, bits_part)) => (ip_part.trim(), bits_part.trim().parse::<u8>().ok()?),
+            None => (trimmed, 32),
+        };
+        if pfx_len > 32 {
+            return None;
+        }
+        let ip: Ipv4Addr = ip_str.parse().ok()?;
+        let mask = if pfx_len == 0 {
+            0
+        } else {
+            u32::MAX << (32 - pfx_len)
+        };
+        let network = u32::from(ip) & mask;
+        Some(Self {
+            ip,
+            network,
+            mask,
+            prefix_len: pfx_len,
+        })
+    }
+
+    pub fn parse_strict(raw: &str) -> ClientResult<Self> {
+        Self::parse(raw).ok_or_else(|| {
+            ClientError::InvalidConfig(format!("无效的 IPv4 CIDR 地址: {}", raw.trim()))
+        })
+    }
+
+    #[inline]
+    pub fn netmask_v4(self) -> Ipv4Addr {
+        Ipv4Addr::from(self.mask)
+    }
+
+    #[inline]
+    pub fn canonical_subnet(self) -> String {
+        format!("{}/{}", Ipv4Addr::from(self.network), self.prefix_len)
+    }
+
+    #[inline]
+    pub fn contains(self, addr: Ipv4Addr) -> bool {
+        (u32::from(addr) & self.mask) == self.network
+    }
 }
 
 pub fn default_isolation_mode() -> String {
@@ -108,8 +188,23 @@ pub struct PublicTunnelSpec {
 
 impl PublicTunnelSpec {
     pub fn is_tailscale_mesh(&self) -> bool {
-        self.driver_type.eq_ignore_ascii_case("headscale")
-            || self.driver_type.eq_ignore_ascii_case("tailscale")
+        is_tailscale_mesh_driver(&self.driver_type)
+    }
+
+    pub fn primary_underlay_endpoint(&self) -> &str {
+        if self.is_tailscale_mesh() {
+            self.derp_relay
+                .as_ref()
+                .map(|r| r.endpoint.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(self.endpoint.trim())
+        } else {
+            self.endpoint.trim()
+        }
+    }
+
+    pub fn has_ipv6_allowed_ips(&self) -> bool {
+        self.allowed_ips.iter().any(|cidr| cidr.contains(':'))
     }
 }
 

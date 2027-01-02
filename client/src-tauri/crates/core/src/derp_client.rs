@@ -1,10 +1,12 @@
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use crypto_box::aead::Aead;
 use crypto_box::{Nonce, PublicKey as BoxPublicKey, SalsaBox, SecretKey as BoxSecretKey};
 use rand::RngCore;
@@ -14,17 +16,20 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
+use crate::crypto::constant_time_eq;
 use crate::mesh_types::DerpRelaySpec;
 
 /// DERP v2 magic header: `"DERP🔑"` (`0x44 0x45 0x52 0x50 0xf0 0x9f 0x94 0x91`).
 const DERP_MAGIC: [u8; 8] = [0x44, 0x45, 0x52, 0x50, 0xf0, 0x9f, 0x94, 0x91];
 const MAX_DERP_FRAME_LEN: usize = 256 * 1024;
+const MAX_HTTP_LINE_BYTES: usize = 4096;
+const MAX_HTTP_HEADER_LINES: usize = 48;
 
 const FRAME_SERVER_KEY: u8 = 0x01;
 const FRAME_CLIENT_INFO: u8 = 0x02;
@@ -260,14 +265,7 @@ impl ServerCertVerifier for Sha256PinnedCertVerifier {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
         let digest = Sha256::digest(end_entity.as_ref());
-        let mut actual = [0u8; 32];
-        actual.copy_from_slice(&digest);
-
-        let mut diff = 0u8;
-        for i in 0..32 {
-            diff |= actual[i] ^ self.expected_sha256[i];
-        }
-        if diff != 0 {
+        if !constant_time_eq(digest.as_slice(), &self.expected_sha256) {
             return Err(TlsError::General(
                 "DERP TLS certificate SHA-256 pin mismatch".into(),
             ));
@@ -425,28 +423,118 @@ fn parse_cert_sha256(raw: &str) -> Result<[u8; 32], String> {
     }
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&decoded);
+    if arr == [0u8; 32] {
+        return Err("DERP TLS 证书指纹不能为全零".into());
+    }
     Ok(arr)
 }
 
-fn resolve_derp_socket_addr(relay: &DerpRelaySpec) -> Result<(SocketAddr, String), String> {
-    let raw = relay.endpoint.trim();
-    let addr_str = if raw.contains(':') {
-        raw.to_string()
-    } else if relay.derp_port > 0 {
-        format!("{raw}:{}", relay.derp_port)
+fn parse_expected_server_pub(raw: &str) -> Result<Option<[u8; 32]>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let stripped = trimmed
+        .rsplit_once(':')
+        .map(|(_, rhs)| rhs.trim())
+        .unwrap_or(trimmed);
+    let bytes = if stripped.len() == 64 {
+        hex::decode(stripped).map_err(|e| format!("无效的 DERP 节点公钥 hex: {e}"))?
     } else {
-        format!("{raw}:443")
+        BASE64
+            .decode(stripped)
+            .map_err(|e| format!("无效的 DERP 节点公钥编码: {e}"))?
+    };
+    if bytes.len() != 32 {
+        return Err(format!("DERP 节点公钥长度非法 ({})", bytes.len()));
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&bytes);
+    if arr == [0u8; 32] {
+        return Err("DERP 节点公钥不能为全零".into());
+    }
+    Ok(Some(arr))
+}
+
+/// Formats `(lookup_host_port, sanitized_host)` for DERP TCP / STUN UDP endpoints, handling bare IPv4,
+/// bare IPv6 (`2001:db8::1`), bracketed IPv6 (`[2001:db8::1]:51821`), and `hostname[:port]`.
+pub fn format_relay_host_port(endpoint: &str, override_port: u16, default_port: u16) -> Result<(String, String), String> {
+    let mut raw = endpoint.trim();
+    if let Some(rest) = raw.strip_prefix("https://").or_else(|| raw.strip_prefix("http://")) {
+        raw = rest.split('/').next().unwrap_or(rest).trim();
+    }
+    if raw.is_empty() {
+        return Err("DERP 节点地址为空".into());
+    }
+    let fallback_port = if override_port > 0 {
+        override_port
+    } else {
+        default_port
     };
 
-    let host_only = addr_str
-        .rsplit_once(':')
-        .map(|(h, _)| h.trim_matches(&['[', ']'][..]).to_string())
-        .unwrap_or_else(|| "derp.nexuswan.internal".to_string());
+    let (host_part, port) = if let Ok(sa) = raw.parse::<SocketAddr>() {
+        (sa.ip().to_string(), sa.port())
+    } else if let Ok(ip) = raw.parse::<IpAddr>() {
+        (ip.to_string(), fallback_port)
+    } else if let Some(rest) = raw.strip_prefix('[') {
+        let (h, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("无效的 IPv6 DERP 地址 ({raw})"))?;
+        let p = tail
+            .strip_prefix(':')
+            .and_then(|p_str| p_str.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(fallback_port);
+        (h.to_string(), p)
+    } else if let Some((h, p_str)) = raw.rsplit_once(':') {
+        if !h.contains(':') {
+            if let Ok(p) = p_str.parse::<u16>() {
+                if p > 0 {
+                    (h.to_string(), p)
+                } else {
+                    (h.to_string(), fallback_port)
+                }
+            } else {
+                (raw.to_string(), fallback_port)
+            }
+        } else {
+            (raw.to_string(), fallback_port)
+        }
+    } else {
+        (raw.to_string(), fallback_port)
+    };
 
-    let addrs: Vec<SocketAddr> = addr_str
-        .to_socket_addrs()
-        .map_err(|e| format!("解析 DERP 节点地址 ({addr_str}) 失败: {e}"))?
+    let clean_host: String = host_part
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
         .collect();
+    if clean_host.is_empty() {
+        return Err("DERP 主机名无效".into());
+    }
+
+    let lookup = if clean_host.contains(':') {
+        format!("[{clean_host}]:{port}")
+    } else {
+        format!("{clean_host}:{port}")
+    };
+    Ok((lookup, clean_host))
+}
+
+/// Asynchronously resolves a DERP or STUN relay endpoint without blocking Tokio worker threads.
+pub async fn resolve_relay_socket_addr(
+    relay: &DerpRelaySpec,
+    default_port: u16,
+) -> Result<(SocketAddr, String), String> {
+    let (addr_str, host_only) = format_relay_host_port(&relay.endpoint, relay.derp_port, default_port)?;
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host(&addr_str),
+    )
+    .await
+    .map_err(|_| format!("解析 DERP 节点地址 ({addr_str}) 超时"))?
+    .map_err(|e| format!("解析 DERP 节点地址 ({addr_str}) 失败: {e}"))?;
+
+    let addrs: Vec<SocketAddr> = resolved.collect();
     if let Some(v4) = addrs.iter().find(|a| a.is_ipv4()) {
         return Ok((*v4, host_only));
     }
@@ -455,6 +543,38 @@ fn resolve_derp_socket_addr(relay: &DerpRelaySpec) -> Result<(SocketAddr, String
         .next()
         .map(|a| (a, host_only))
         .ok_or_else(|| format!("DERP 节点地址 ({addr_str}) 未返回有效 IP"))
+}
+
+async fn read_bounded_http_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let mut out = Vec::new();
+    loop {
+        let buf = reader
+            .fill_buf()
+            .await
+            .map_err(|e| format!("读取 DERP HTTP 响应失败: {e}"))?;
+        if buf.is_empty() {
+            break;
+        }
+        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if out.len() + take > max_bytes {
+                return Err("DERP HTTP 响应行长度超出安全上限".into());
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            break;
+        }
+        let chunk_len = buf.len();
+        if out.len() + chunk_len > max_bytes {
+            return Err("DERP HTTP 响应行长度超出安全上限".into());
+        }
+        out.extend_from_slice(buf);
+        reader.consume(chunk_len);
+    }
+    String::from_utf8(out).map_err(|e| format!("DERP HTTP 响应包含非法 UTF-8: {e}"))
 }
 
 async fn connect_protected_tcp(
@@ -529,7 +649,8 @@ async fn run_single_derp_session(
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
     let expected_sha256 = parse_cert_sha256(&relay.cert_sha256)?;
-    let (target_addr, host_header) = resolve_derp_socket_addr(relay)?;
+    let expected_server_pub = parse_expected_server_pub(&relay.server_public_key)?;
+    let (target_addr, host_header) = resolve_relay_socket_addr(relay, 443).await?;
     let tcp = connect_protected_tcp(target_addr, protector).await?;
 
     #[allow(deprecated)]
@@ -570,25 +691,36 @@ async fn run_single_derp_session(
         .await
         .map_err(|e| format!("刷新 DERP HTTP Upgrade 请求失败: {e}"))?;
 
-    let mut status_line = String::new();
-    tokio::time::timeout(Duration::from_secs(6), reader.read_line(&mut status_line))
-        .await
-        .map_err(|_| "读取 DERP HTTP Upgrade 响应超时".to_string())?
-        .map_err(|e| format!("读取 DERP HTTP Upgrade 状态行失败: {e}"))?;
-    if !status_line.contains(" 101 ") {
+    let status_line = tokio::time::timeout(
+        Duration::from_secs(6),
+        read_bounded_http_line(&mut reader, MAX_HTTP_LINE_BYTES),
+    )
+    .await
+    .map_err(|_| "读取 DERP HTTP Upgrade 响应超时".to_string())??;
+    let status_parts: Vec<&str> = status_line.split_whitespace().collect();
+    if status_parts.len() < 2
+        || !status_parts[0].starts_with("HTTP/1.")
+        || status_parts[1] != "101"
+    {
         return Err(format!(
             "DERP 节点拒绝协议升级: {}",
             status_line.trim()
         ));
     }
+    let mut header_count = 0usize;
     loop {
-        let mut hdr_line = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut hdr_line))
-            .await
-            .map_err(|_| "读取 DERP HTTP 响应头超时".to_string())?
-            .map_err(|e| format!("读取 DERP HTTP 响应头失败: {e}"))?;
-        if n == 0 || hdr_line == "\r\n" || hdr_line == "\n" {
+        let hdr_line = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_bounded_http_line(&mut reader, MAX_HTTP_LINE_BYTES),
+        )
+        .await
+        .map_err(|_| "读取 DERP HTTP 响应头超时".to_string())??;
+        if hdr_line.is_empty() || hdr_line == "\r\n" || hdr_line == "\n" {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADER_LINES {
+            return Err("DERP HTTP 响应头行数超出安全上限".into());
         }
     }
 
@@ -605,6 +737,14 @@ async fn run_single_derp_session(
     }
     let mut server_pub = [0u8; 32];
     server_pub.copy_from_slice(&server_key_payload[8..40]);
+    if server_pub == [0u8; 32] {
+        return Err("DERP 节点返回了非法的全零公钥".into());
+    }
+    if let Some(pinned_pub) = expected_server_pub {
+        if !constant_time_eq(&server_pub, &pinned_pub) {
+            return Err("DERP 节点 FrameServerKey 公钥与控制端下发公钥不匹配".into());
+        }
+    }
 
     // 3. Send FrameClientInfo (0x02): [32B self_node_pub][24B nonce][nacl_box("{\"version\":2}")]
     let server_pk = BoxPublicKey::from(server_pub);

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -13,61 +13,29 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::crypto::decode_key_32;
-use crate::derp_client::{spawn_derp_client, SocketProtector};
+use crate::derp_client::{resolve_relay_socket_addr, spawn_derp_client, SocketProtector};
 use crate::disco_stun::{
     build_stun_binding_request, derive_disco_keypair, discover_local_lan_endpoints,
     is_disco_packet, is_stun_packet, open_disco_message, parse_disco_public_key,
     parse_stun_binding_response, seal_disco_message, DiscoMessage,
 };
 use crate::mesh_types::{
-    CompiledFirewallRuleSpec, DerpRelaySpec, MeshPeerSpec, MeshTelemetrySnapshot, PublicTunnelSpec,
+    CompiledFirewallRuleSpec, DerpRelaySpec, Ipv4Cidr, MeshPeerSpec, MeshTelemetrySnapshot,
+    PublicTunnelSpec,
 };
 
 const MAX_PACKET_BUF: usize = 65536;
 const DIRECT_PATH_LEASE: Duration = Duration::from_secs(45);
 const DISCO_PROBE_COOLDOWN: Duration = Duration::from_secs(3);
 const DISCO_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-const FLOW_CACHE_TTL: Duration = Duration::from_secs(65);
+const TCP_FLOW_CACHE_TTL: Duration = Duration::from_secs(7500);
+const UDP_FLOW_CACHE_TTL: Duration = Duration::from_secs(90);
+const ICMP_FLOW_CACHE_TTL: Duration = Duration::from_secs(15);
+const MAX_CACHED_PEER_ADDRS: usize = 4096;
+const MAX_QUARANTINED_ENDPOINTS: usize = 1024;
+const MAX_PENDING_DISCO_PINGS: usize = 64;
 
-#[derive(Debug, Clone, Copy)]
-struct Ipv4Prefix {
-    network: u32,
-    mask: u32,
-    prefix_len: u8,
-}
-
-impl Ipv4Prefix {
-    fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.contains(':') {
-            return None;
-        }
-        let (ip_str, pfx_len) = match trimmed.split_once('/') {
-            Some((ip_part, bits_part)) => (ip_part.trim(), bits_part.trim().parse::<u8>().ok()?),
-            None => (trimmed, 32),
-        };
-        if pfx_len > 32 {
-            return None;
-        }
-        let ipv4: Ipv4Addr = ip_str.parse().ok()?;
-        let mask = if pfx_len == 0 {
-            0
-        } else {
-            u32::MAX << (32 - pfx_len)
-        };
-        let network = u32::from(ipv4) & mask;
-        Some(Self {
-            network,
-            mask,
-            prefix_len: pfx_len,
-        })
-    }
-
-    #[inline]
-    fn contains(self, ip: Ipv4Addr) -> bool {
-        (u32::from(ip) & self.mask) == self.network
-    }
-}
+type Ipv4Prefix = Ipv4Cidr;
 
 struct PeerSession {
     slot_idx: u32,
@@ -115,14 +83,38 @@ impl PeerSession {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CidrSelector {
+    Any,
+    Prefixes(Vec<Ipv4Prefix>),
+    NoneMatched,
+}
+
+impl CidrSelector {
+    fn matches(&self, ip: Ipv4Addr) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Prefixes(list) => list.iter().any(|p| p.contains(ip)),
+            Self::NoneMatched => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortSelector {
+    Any,
+    Range(u16, u16),
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CompiledRule {
     priority: i32,
     allow: bool,
     proto: RuleProto,
-    srcs: Vec<Ipv4Prefix>,
-    dsts: Vec<Ipv4Prefix>,
-    port_range: Option<(u16, u16)>,
+    srcs: CidrSelector,
+    dsts: CidrSelector,
+    port_range: PortSelector,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +132,27 @@ struct FlowKey {
     remote_ip: Ipv4Addr,
     local_port: u16,
     remote_port: u16,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ParsedIpv4Packet {
+    proto: u8,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    l4_flags: u8,
+    is_non_initial_frag: bool,
+    is_tiny_frag: bool,
+}
+
+#[inline]
+fn flow_ttl_for_proto(proto: u8) -> Duration {
+    match proto {
+        6 => TCP_FLOW_CACHE_TTL,
+        1 => ICMP_FLOW_CACHE_TTL,
+        _ => UDP_FLOW_CACHE_TTL,
+    }
 }
 
 struct FirewallEngine {
@@ -160,13 +173,14 @@ impl FirewallEngine {
     }
 
     fn reload(&mut self, spec: &PublicTunnelSpec) {
-        self.isolated = spec.isolation_mode.eq_ignore_ascii_case("isolated");
+        let next_isolated = spec.isolation_mode.eq_ignore_ascii_case("isolated");
         let mut parsed: Vec<CompiledRule> = spec
             .firewall_rules
             .iter()
             .map(Self::compile_one)
             .collect();
         parsed.sort_by_key(|r| r.priority);
+        self.isolated = next_isolated;
         self.rules = parsed;
     }
 
@@ -175,14 +189,15 @@ impl FirewallEngine {
             "tcp" => RuleProto::Tcp,
             "udp" => RuleProto::Udp,
             "icmp" => RuleProto::Icmp,
+            "" | "*" | "all" | "any" => RuleProto::All,
             _ => RuleProto::All,
         };
-        let srcs = parse_cidr_list(&raw.src_cidrs);
-        let dsts = parse_cidr_list(&raw.dst_cidrs);
-        let port_range = parse_port_range(&raw.port_range);
+        let srcs = parse_cidr_selector(&raw.src_cidrs);
+        let dsts = parse_cidr_selector(&raw.dst_cidrs);
+        let port_range = parse_port_selector(&raw.port_range);
         CompiledRule {
             priority: raw.priority,
-            allow: !raw.action.trim().eq_ignore_ascii_case("drop"),
+            allow: raw.action.trim().is_empty() || raw.action.trim().eq_ignore_ascii_case("allow"),
             proto,
             srcs,
             dsts,
@@ -191,82 +206,164 @@ impl FirewallEngine {
     }
 
     fn record_outbound(&mut self, pkt: &[u8], now: Instant) {
-        let Some((proto, src_ip, dst_ip, sport, dport, _)) = parse_ipv4_l4(pkt) else {
+        let Some(p) = parse_ipv4_l4(pkt) else {
             return;
         };
-        if proto != 6 && proto != 17 {
+        if p.is_non_initial_frag || p.is_tiny_frag {
             return;
         }
         if self.outbound_flows.len() >= 4096 {
             self.outbound_flows
-                .retain(|_, ts| now.duration_since(*ts) <= FLOW_CACHE_TTL);
+                .retain(|k, ts| now.duration_since(*ts) <= flow_ttl_for_proto(k.proto));
         }
-        let key = FlowKey {
-            proto,
-            local_ip: src_ip,
-            remote_ip: dst_ip,
-            local_port: sport,
-            remote_port: dport,
-        };
-        self.outbound_flows.insert(key, now);
+
+        match p.proto {
+            6 => {
+                // Record locally-originated non-RST TCP packets from our own OS TUN so active or long-idle
+                // local TCP connections (SSH, DB, WebSockets) never freeze across hot-reloads or idle periods.
+                if (p.l4_flags & 0x04) == 0 {
+                    let key = FlowKey {
+                        proto: 6,
+                        local_ip: p.src_ip,
+                        remote_ip: p.dst_ip,
+                        local_port: p.sport,
+                        remote_port: p.dport,
+                    };
+                    self.outbound_flows.insert(key, now);
+                }
+            }
+            17 => {
+                let key = FlowKey {
+                    proto: 17,
+                    local_ip: p.src_ip,
+                    remote_ip: p.dst_ip,
+                    local_port: p.sport,
+                    remote_port: p.dport,
+                };
+                self.outbound_flows.insert(key, now);
+            }
+            1 if p.l4_flags == 8 => {
+                // Outbound ICMP Echo Request
+                let key = FlowKey {
+                    proto: 1,
+                    local_ip: p.src_ip,
+                    remote_ip: p.dst_ip,
+                    local_port: 0,
+                    remote_port: 0,
+                };
+                self.outbound_flows.insert(key, now);
+            }
+            _ => {}
+        }
     }
 
     fn allow_inbound(&mut self, pkt: &[u8], now: Instant) -> bool {
-        let Some((proto, src_ip, dst_ip, sport, dport, l4_flags)) = parse_ipv4_l4(pkt) else {
-            // Non-IPv4 packets: allow only when not isolated
-            return !self.isolated;
+        let Some(p) = parse_ipv4_l4(pkt) else {
+            // Reject non-IPv4 / malformed frames on the IPv4 overlay dataplane
+            return false;
         };
+        if p.is_tiny_frag {
+            // Block RFC 1858 / RFC 3128 tiny-fragment L4 header-split attacks unconditionally
+            return false;
+        }
 
-        // 1. Stateful return traffic for locally originated flows
-        match proto {
-            1 => {
-                // ICMP Echo Reply (0), Destination Unreachable (3), Time Exceeded (11)
-                if l4_flags == 0 || l4_flags == 3 || l4_flags == 11 {
-                    return true;
-                }
-            }
-            6 | 17 => {
-                let reverse_key = FlowKey {
-                    proto,
-                    local_ip: dst_ip,
-                    remote_ip: src_ip,
-                    local_port: dport,
-                    remote_port: sport,
-                };
-                if let Some(seen) = self.outbound_flows.get_mut(&reverse_key) {
-                    if now.duration_since(*seen) <= FLOW_CACHE_TTL {
-                        *seen = now;
-                        return true;
+        // 1. Stateful return traffic strictly matching locally originated outbound flows
+        if !p.is_non_initial_frag {
+            match p.proto {
+                1 => {
+                    if p.l4_flags == 0 {
+                        let echo_key = FlowKey {
+                            proto: 1,
+                            local_ip: p.dst_ip,
+                            remote_ip: p.src_ip,
+                            local_port: 0,
+                            remote_port: 0,
+                        };
+                        if let Some(seen) = self.outbound_flows.get_mut(&echo_key) {
+                            if now.duration_since(*seen) <= ICMP_FLOW_CACHE_TTL {
+                                return true;
+                            }
+                        }
+                    } else if p.l4_flags == 3 || p.l4_flags == 11 {
+                        let has_active_peer_flow = self.outbound_flows.iter().any(|(k, ts)| {
+                            k.local_ip == p.dst_ip
+                                && k.remote_ip == p.src_ip
+                                && now.duration_since(*ts) <= UDP_FLOW_CACHE_TTL
+                        });
+                        if has_active_peer_flow {
+                            return true;
+                        }
                     }
                 }
-                // Established TCP segments (ACK without SYN)
-                if proto == 6 && (l4_flags & 0x10) != 0 && (l4_flags & 0x02) == 0 {
-                    return true;
+                6 | 17 => {
+                    let reverse_key = FlowKey {
+                        proto: p.proto,
+                        local_ip: p.dst_ip,
+                        remote_ip: p.src_ip,
+                        local_port: p.dport,
+                        remote_port: p.sport,
+                    };
+                    let ttl = flow_ttl_for_proto(p.proto);
+                    if let Some(seen) = self.outbound_flows.get_mut(&reverse_key) {
+                        if now.duration_since(*seen) <= ttl {
+                            *seen = now;
+                            return true;
+                        }
+                    }
                 }
+                _ => {}
             }
-            _ => {}
+        } else {
+            // Reassembly fragments (`frag_offset > 0`) for active locally-originated outbound flows
+            let ttl = flow_ttl_for_proto(p.proto);
+            let has_matching_flow = self.outbound_flows.iter().any(|(k, ts)| {
+                k.proto == p.proto
+                    && k.local_ip == p.dst_ip
+                    && k.remote_ip == p.src_ip
+                    && now.duration_since(*ts) <= ttl
+            });
+            if has_matching_flow {
+                return true;
+            }
         }
 
         // 2. Priority-ordered ACL rules
         for rule in &self.rules {
             let proto_ok = match rule.proto {
                 RuleProto::All => true,
-                RuleProto::Tcp => proto == 6,
-                RuleProto::Udp => proto == 17,
-                RuleProto::Icmp => proto == 1,
+                RuleProto::Tcp => p.proto == 6,
+                RuleProto::Udp => p.proto == 17,
+                RuleProto::Icmp => p.proto == 1,
             };
             if !proto_ok {
                 continue;
             }
-            if !rule.srcs.is_empty() && !rule.srcs.iter().any(|p| p.contains(src_ip)) {
+            if !rule.srcs.matches(p.src_ip) || !rule.dsts.matches(p.dst_ip) {
                 continue;
             }
-            if !rule.dsts.is_empty() && !rule.dsts.iter().any(|p| p.contains(dst_ip)) {
-                continue;
-            }
-            if let Some((p_start, p_end)) = rule.port_range {
-                if (proto != 6 && proto != 17) || dport < p_start || dport > p_end {
+            match rule.port_range {
+                PortSelector::Any => {}
+                PortSelector::Invalid => {
+                    if !rule.allow {
+                        return false;
+                    }
                     continue;
+                }
+                PortSelector::Range(p_start, p_end) => {
+                    if p.proto != 6 && p.proto != 17 {
+                        continue;
+                    }
+                    if p.is_non_initial_frag {
+                        // Fail-closed: non-initial fragments carry no L4 destination port, so they must
+                        // never bypass a matching IP/proto DROP rule nor satisfy a port-restricted ALLOW rule.
+                        if !rule.allow {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if p.dport < p_start || p.dport > p_end {
+                        continue;
+                    }
                 }
             }
             return rule.allow;
@@ -277,70 +374,153 @@ impl FirewallEngine {
     }
 }
 
-fn parse_cidr_list(raw_list: &[String]) -> Vec<Ipv4Prefix> {
+fn parse_cidr_selector(raw_list: &[String]) -> CidrSelector {
+    if raw_list.is_empty() {
+        return CidrSelector::Any;
+    }
     let mut out = Vec::new();
+    let mut had_non_empty = false;
     for item in raw_list {
         let t = item.trim();
-        if t.is_empty() || t == "*" || t.eq_ignore_ascii_case("any") || t == "0.0.0.0/0" {
-            // Wildcard matches every IPv4 address -> return empty list (unrestricted)
-            return Vec::new();
+        if t.is_empty() {
+            continue;
+        }
+        had_non_empty = true;
+        if t == "*" || t.eq_ignore_ascii_case("any") || t == "0.0.0.0/0" {
+            return CidrSelector::Any;
         }
         if let Some(pfx) = Ipv4Prefix::parse(t) {
             out.push(pfx);
         }
     }
-    out
+    if !had_non_empty {
+        CidrSelector::Any
+    } else if out.is_empty() {
+        CidrSelector::NoneMatched
+    } else {
+        CidrSelector::Prefixes(out)
+    }
 }
 
-fn parse_port_range(raw: &str) -> Option<(u16, u16)> {
+fn parse_port_selector(raw: &str) -> PortSelector {
     let t = raw.trim();
     if t.is_empty() || t == "*" || t.eq_ignore_ascii_case("any") || t == "0" {
-        return None;
+        return PortSelector::Any;
     }
     if let Some((a, b)) = t.split_once('-').or_else(|| t.split_once(':')) {
-        let start = a.trim().parse::<u16>().ok()?;
-        let end = b.trim().parse::<u16>().ok()?;
-        if start > 0 && end >= start {
-            return Some((start, end));
+        if let (Ok(start), Ok(end)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+            if start > 0 && end >= start {
+                return PortSelector::Range(start, end);
+            }
         }
-        return None;
+        return PortSelector::Invalid;
     }
-    let single = t.parse::<u16>().ok()?;
-    if single > 0 {
-        Some((single, single))
-    } else {
-        None
+    match t.parse::<u16>() {
+        Ok(single) if single > 0 => PortSelector::Range(single, single),
+        _ => PortSelector::Invalid,
     }
 }
 
-/// Extracts `(ip_proto, src_ip, dst_ip, src_port, dst_port, tcp_flags_or_icmp_type)` from an IPv4 packet.
-fn parse_ipv4_l4(pkt: &[u8]) -> Option<(u8, Ipv4Addr, Ipv4Addr, u16, u16, u8)> {
+/// Parses an IPv4 packet with total-length & fragmentation inspection.
+fn parse_ipv4_l4(pkt: &[u8]) -> Option<ParsedIpv4Packet> {
     if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
         return None;
     }
     let ihl = ((pkt[0] & 0x0f) as usize) * 4;
-    if ihl < 20 || pkt.len() < ihl {
+    let total_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+    if ihl < 20 || total_len < ihl || pkt.len() < total_len {
         return None;
     }
+    let pkt = &pkt[..total_len];
+    let frag_field = u16::from_be_bytes([pkt[6], pkt[7]]);
+    let more_frags = (frag_field & 0x2000) != 0;
+    let frag_offset = frag_field & 0x1fff;
     let proto = pkt[9];
     let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
     let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
     let l4 = &pkt[ihl..];
+
+    if frag_offset != 0 {
+        return Some(ParsedIpv4Packet {
+            proto,
+            src_ip,
+            dst_ip,
+            sport: 0,
+            dport: 0,
+            l4_flags: 0,
+            is_non_initial_frag: true,
+            is_tiny_frag: false,
+        });
+    }
+
+    let min_l4_hdr = match proto {
+        6 => 20,
+        17 | 1 => 8,
+        _ => 0,
+    };
+    if more_frags && l4.len() < min_l4_hdr {
+        return Some(ParsedIpv4Packet {
+            proto,
+            src_ip,
+            dst_ip,
+            sport: 0,
+            dport: 0,
+            l4_flags: 0,
+            is_non_initial_frag: false,
+            is_tiny_frag: true,
+        });
+    }
 
     match proto {
         6 if l4.len() >= 14 => {
             let sport = u16::from_be_bytes([l4[0], l4[1]]);
             let dport = u16::from_be_bytes([l4[2], l4[3]]);
             let flags = l4[13];
-            Some((proto, src_ip, dst_ip, sport, dport, flags))
+            Some(ParsedIpv4Packet {
+                proto,
+                src_ip,
+                dst_ip,
+                sport,
+                dport,
+                l4_flags: flags,
+                is_non_initial_frag: false,
+                is_tiny_frag: false,
+            })
         }
         17 if l4.len() >= 8 => {
             let sport = u16::from_be_bytes([l4[0], l4[1]]);
             let dport = u16::from_be_bytes([l4[2], l4[3]]);
-            Some((proto, src_ip, dst_ip, sport, dport, 0))
+            Some(ParsedIpv4Packet {
+                proto,
+                src_ip,
+                dst_ip,
+                sport,
+                dport,
+                l4_flags: 0,
+                is_non_initial_frag: false,
+                is_tiny_frag: false,
+            })
         }
-        1 if !l4.is_empty() => Some((proto, src_ip, dst_ip, 0, 0, l4[0])),
-        _ => Some((proto, src_ip, dst_ip, 0, 0, 0)),
+        1 if !l4.is_empty() => Some(ParsedIpv4Packet {
+            proto,
+            src_ip,
+            dst_ip,
+            sport: 0,
+            dport: 0,
+            l4_flags: l4[0],
+            is_non_initial_frag: false,
+            is_tiny_frag: false,
+        }),
+        _ => Some(ParsedIpv4Packet {
+            proto,
+            src_ip,
+            dst_ip,
+            sport: 0,
+            dport: 0,
+            l4_flags: 0,
+            is_non_initial_frag: false,
+            is_tiny_frag: false,
+        }),
     }
 }
 
@@ -383,6 +563,7 @@ impl MeshState {
         assigned_ipv4: Option<Ipv4Addr>,
         has_socket_protector: bool,
         initial_spec: &PublicTunnelSpec,
+        initial_stun_target: Option<SocketAddr>,
     ) -> Self {
         let bt_sec = BtStaticSecret::from(self_priv);
         let self_node_pub = *BtPublicKey::from(&bt_sec).as_bytes();
@@ -404,7 +585,7 @@ impl MeshState {
             addr_to_pub: HashMap::new(),
             firewall: FirewallEngine::from_spec(initial_spec),
             local_udp_port,
-            stun_target: None,
+            stun_target: initial_stun_target,
             stun_mapped: None,
             discovered_endpoints: Vec::new(),
             tunnel_routed_prefixes: Vec::new(),
@@ -412,7 +593,7 @@ impl MeshState {
             block_all_direct_underlay: false,
             looped_endpoints: HashSet::new(),
         };
-        state.apply_topology(initial_spec);
+        state.apply_topology(initial_spec, initial_stun_target);
         state
     }
 
@@ -552,7 +733,33 @@ impl MeshState {
             })
     }
 
+    fn cache_peer_addr(&mut self, addr: SocketAddr, pk: [u8; 32]) {
+        if !self.addr_to_pub.contains_key(&addr) && self.addr_to_pub.len() >= MAX_CACHED_PEER_ADDRS
+        {
+            let active_addrs: HashSet<SocketAddr> = self
+                .peers_by_pub
+                .values()
+                .flat_map(|p| {
+                    p.best_addr
+                        .map(|(a, _)| a)
+                        .into_iter()
+                        .chain(p.known_endpoints.iter().copied())
+                })
+                .collect();
+            self.addr_to_pub.retain(|a, _| active_addrs.contains(a));
+            if self.addr_to_pub.len() >= MAX_CACHED_PEER_ADDRS {
+                self.addr_to_pub.clear();
+            }
+        }
+        self.addr_to_pub.insert(addr, pk);
+    }
+
     fn quarantine_looped_endpoint(&mut self, addr: SocketAddr) {
+        if self.looped_endpoints.len() >= MAX_QUARANTINED_ENDPOINTS
+            && !self.looped_endpoints.contains(&addr)
+        {
+            self.looped_endpoints.clear();
+        }
         if self.looped_endpoints.insert(addr) {
             warn!(
                 looped_endpoint = %addr,
@@ -568,7 +775,7 @@ impl MeshState {
         }
     }
 
-    fn apply_topology(&mut self, spec: &PublicTunnelSpec) {
+    fn apply_topology(&mut self, spec: &PublicTunnelSpec, stun_target: Option<SocketAddr>) {
         self.keepalive_sec = if spec.persistent_keepalive > 0 {
             spec.persistent_keepalive
         } else {
@@ -576,7 +783,7 @@ impl MeshState {
         };
         self.firewall.reload(spec);
         self.rebuild_route_filters(spec);
-        self.stun_target = resolve_stun_addr(spec.derp_relay.as_ref());
+        self.stun_target = stun_target;
         self.refresh_discovered_endpoints();
 
         let mut wanted_pubs = HashMap::<[u8; 32], &MeshPeerSpec>::new();
@@ -748,25 +955,15 @@ fn parse_endpoint_list(raw_list: &[String]) -> Vec<SocketAddr> {
         .collect()
 }
 
-fn resolve_stun_addr(derp: Option<&DerpRelaySpec>) -> Option<SocketAddr> {
+async fn resolve_stun_addr_async(derp: Option<&DerpRelaySpec>) -> Option<SocketAddr> {
     let relay = derp?;
-    let raw = relay.endpoint.trim();
-    if raw.is_empty() {
+    if relay.endpoint.trim().is_empty() {
         return None;
     }
-    let addr_str = if raw.contains(':') {
-        raw.to_string()
-    } else if relay.derp_port > 0 {
-        format!("{raw}:{}", relay.derp_port)
-    } else {
-        format!("{raw}:3478")
-    };
-    let addrs: Vec<SocketAddr> = addr_str.to_socket_addrs().ok()?.collect();
-    addrs
-        .iter()
-        .find(|a| a.is_ipv4())
-        .copied()
-        .or_else(|| addrs.into_iter().next())
+    resolve_relay_socket_addr(relay, 3478)
+        .await
+        .ok()
+        .map(|(addr, _)| addr)
 }
 
 /// Runs the unified multi-peer Tailscale/Headscale P2P BoringTun + TLS DERP + STUN + Disco dataplane loop.
@@ -802,12 +999,14 @@ pub async fn run_mesh_dataplane_loop(
         stop_rx.clone(),
     );
 
+    let initial_stun_target = resolve_stun_addr_async(initial_spec.derp_relay.as_ref()).await;
     let mut state = MeshState::new(
         self_priv_32,
         local_udp_port,
         assigned_ipv4,
         has_protector,
         &initial_spec,
+        initial_stun_target,
     );
 
     // Publish initial Disco key & local LAN endpoints immediately before first STUN reply arrives
@@ -820,11 +1019,14 @@ pub async fn run_mesh_dataplane_loop(
             .collect();
     }
 
-    // Fire immediate STUN Binding Request on startup (+ retry burst after 600ms)
-    let mut pending_stun_tx: Option<[u8; 12]> = None;
+    // Track last 4 sent STUN transaction IDs so retries never overwrite an in-flight STUN response
+    // and unsolicited spoofed STUN packets are strictly rejected.
+    let mut recent_stun_txs: [Option<[u8; 12]>; 4] = [None; 4];
+    let mut stun_tx_slot: usize = 0;
     if let Some(stun_addr) = state.stun_target {
         let (tx_id, req_pkt) = build_stun_binding_request();
-        pending_stun_tx = Some(tx_id);
+        recent_stun_txs[stun_tx_slot] = Some(tx_id);
+        stun_tx_slot = (stun_tx_slot + 1) % recent_stun_txs.len();
         let _ = udp.send_to(&req_pkt, stun_addr).await;
     }
 
@@ -868,7 +1070,8 @@ pub async fn run_mesh_dataplane_loop(
                 if state.stun_mapped.is_none() {
                     if let Some(stun_addr) = state.stun_target {
                         let (tx_id, req_pkt) = build_stun_binding_request();
-                        pending_stun_tx = Some(tx_id);
+                        recent_stun_txs[stun_tx_slot] = Some(tx_id);
+                        stun_tx_slot = (stun_tx_slot + 1) % recent_stun_txs.len();
                         let _ = udp.send_to(&req_pkt, stun_addr).await;
                     }
                 }
@@ -879,7 +1082,8 @@ pub async fn run_mesh_dataplane_loop(
                 if changed.is_ok() {
                     let next_spec = topology_rx.borrow().clone();
                     let _ = derp_spec_tx.send(next_spec.derp_relay.clone());
-                    state.apply_topology(&next_spec);
+                    let next_stun = resolve_stun_addr_async(next_spec.derp_relay.as_ref()).await;
+                    state.apply_topology(&next_spec, next_stun);
                 }
             }
 
@@ -896,9 +1100,11 @@ pub async fn run_mesh_dataplane_loop(
                 // ever gets routed back into the TUN interface by the OS kernel, drop it on the very
                 // first packet and quarantine that destination endpoint immediately!
                 if state.local_udp_port > 0 {
-                    if let Some((17, src_ip, dst_ip, sport, dport, _)) = parse_ipv4_l4(&plain_pkt) {
-                        if sport == state.local_udp_port
-                            && (state.assigned_ipv4.is_none() || Some(src_ip) == state.assigned_ipv4)
+                    if let Some(p) = parse_ipv4_l4(&plain_pkt) {
+                        if p.proto == 17
+                            && !p.is_non_initial_frag
+                            && p.sport == state.local_udp_port
+                            && (state.assigned_ipv4.is_none() || Some(p.src_ip) == state.assigned_ipv4)
                         {
                             let ihl = ((plain_pkt[0] & 0x0f) as usize) * 4;
                             let udp_payload = if plain_pkt.len() >= ihl + 8 {
@@ -906,7 +1112,7 @@ pub async fn run_mesh_dataplane_loop(
                             } else {
                                 &[]
                             };
-                            let looped_dst = SocketAddr::new(IpAddr::V4(dst_ip), dport);
+                            let looped_dst = SocketAddr::new(IpAddr::V4(p.dst_ip), p.dport);
                             if is_disco_packet(udp_payload)
                                 || is_stun_packet(udp_payload)
                                 || state.has_peer_endpoint(looped_dst)
@@ -957,12 +1163,12 @@ pub async fn run_mesh_dataplane_loop(
                         let now = Instant::now();
                         if is_stun_packet(pkt) {
                             if let Some((rx_txid, mapped)) = parse_stun_binding_response(pkt) {
-                                if pending_stun_tx.map(|t| t == rx_txid).unwrap_or(true) {
-                                    if state.stun_mapped != Some(mapped) {
-                                        info!(stun_endpoint = %mapped, "Discovered public UDP endpoint via STUN");
-                                        state.stun_mapped = Some(mapped);
-                                        state.refresh_discovered_endpoints();
-                                    }
+                                if recent_stun_txs.contains(&Some(rx_txid))
+                                    && state.stun_mapped != Some(mapped)
+                                {
+                                    info!(stun_endpoint = %mapped, "Discovered public UDP endpoint via STUN");
+                                    state.stun_mapped = Some(mapped);
+                                    state.refresh_discovered_endpoints();
                                 }
                             }
                         } else if is_disco_packet(pkt) {
@@ -1079,7 +1285,8 @@ pub async fn run_mesh_dataplane_loop(
                 state.refresh_discovered_endpoints();
                 if let Some(stun_addr) = state.stun_target {
                     let (tx_id, req_pkt) = build_stun_binding_request();
-                    pending_stun_tx = Some(tx_id);
+                    recent_stun_txs[stun_tx_slot] = Some(tx_id);
+                    stun_tx_slot = (stun_tx_slot + 1) % recent_stun_txs.len();
                     let _ = udp.send_to(&req_pkt, stun_addr).await;
                 }
             }
@@ -1263,6 +1470,13 @@ async fn send_disco_ping_udp(
         &ping,
     ) {
         if let Some(peer) = state.peers_by_pub.get_mut(&peer_pub) {
+            if peer.pending_pings.len() >= MAX_PENDING_DISCO_PINGS {
+                peer.pending_pings
+                    .retain(|_, (_, sent)| now.duration_since(*sent) <= Duration::from_secs(5));
+                if peer.pending_pings.len() >= MAX_PENDING_DISCO_PINGS {
+                    peer.pending_pings.clear();
+                }
+            }
             peer.pending_pings.insert(tx_id, (target_addr, now));
         }
         let _ = udp.send_to(&sealed, target_addr).await;
@@ -1354,7 +1568,6 @@ async fn handle_inbound_disco_udp(
                             peer.disco_rtt_ms = Some(rtt);
                         }
                         peer.best_addr = Some((src_addr, now));
-                        state.addr_to_pub.insert(src_addr, pk);
                         if cur_direct.is_none() {
                             info!(
                                 peer_addr = %src_addr,
@@ -1363,6 +1576,15 @@ async fn handle_inbound_disco_udp(
                             );
                         }
                     }
+                }
+                if state
+                    .peers_by_pub
+                    .get(&pk)
+                    .and_then(|p| p.best_addr)
+                    .map(|(a, _)| a == src_addr)
+                    .unwrap_or(false)
+                {
+                    state.cache_peer_addr(src_addr, pk);
                 }
             }
         }
@@ -1510,7 +1732,7 @@ async fn handle_inbound_wg_udp(
                 }
             }
             if let Some(pk) = matched {
-                state.addr_to_pub.insert(src_addr, pk);
+                state.cache_peer_addr(src_addr, pk);
             }
             return;
         }
@@ -1522,40 +1744,41 @@ async fn handle_inbound_wg_udp(
     };
 
     let mut plain_deliver: Option<Vec<u8>> = None;
+    let mut refresh_cached_addr = false;
     if let Some(peer) = state.peers_by_pub.get_mut(&pk) {
         match peer.tunn.decapsulate(Some(src_addr.ip()), pkt, scratch_buf) {
             TunnResult::WriteToNetwork(reply) => {
                 let reply_vec = reply.to_vec();
                 peer.merge_endpoint(src_addr);
                 peer.best_addr = Some((src_addr, now));
-                state.addr_to_pub.insert(src_addr, pk);
+                refresh_cached_addr = true;
                 let _ = udp.send_to(&reply_vec, src_addr).await;
                 flush_queued_wg_udp(peer, src_addr, scratch_buf, udp).await;
             }
             TunnResult::WriteToTunnelV4(plain_ip, src_v4) => {
                 peer.merge_endpoint(src_addr);
                 peer.best_addr = Some((src_addr, now));
-                state.addr_to_pub.insert(src_addr, pk);
+                refresh_cached_addr = true;
                 if peer.matches_ip(src_v4).is_some() {
                     plain_deliver = Some(plain_ip.to_vec());
                 } else {
                     debug!(%src_v4, "Dropped spoofed source IP from mesh peer over UDP");
                 }
             }
-            TunnResult::WriteToTunnelV6(plain_ip, _) => {
-                peer.merge_endpoint(src_addr);
-                peer.best_addr = Some((src_addr, now));
-                state.addr_to_pub.insert(src_addr, pk);
-                plain_deliver = Some(plain_ip.to_vec());
+            TunnResult::WriteToTunnelV6(_, src_v6) => {
+                debug!(%src_v6, "Dropped unconfigured IPv6 packet from mesh peer over UDP");
             }
             TunnResult::Done if msg_type == 4 => {
                 // Authenticated WireGuard empty keepalive packet: refresh direct UDP lease
                 peer.merge_endpoint(src_addr);
                 peer.best_addr = Some((src_addr, now));
-                state.addr_to_pub.insert(src_addr, pk);
+                refresh_cached_addr = true;
             }
             _ => {}
         }
+    }
+    if refresh_cached_addr {
+        state.cache_peer_addr(src_addr, pk);
     }
 
     if let Some(plain_pkt) = plain_deliver {
@@ -1608,8 +1831,8 @@ async fn handle_inbound_wg_derp(
                     debug!(%src_v4, "Dropped spoofed source IP from mesh peer over DERP");
                 }
             }
-            TunnResult::WriteToTunnelV6(plain_ip, _) => {
-                plain_deliver = Some(plain_ip.to_vec());
+            TunnResult::WriteToTunnelV6(_, src_v6) => {
+                debug!(%src_v6, "Dropped unconfigured IPv6 packet from mesh peer over DERP");
             }
             _ => {}
         }

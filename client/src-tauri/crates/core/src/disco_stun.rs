@@ -204,13 +204,13 @@ fn parse_disco_inner(plain: &[u8]) -> Option<DiscoMessage> {
             Some(DiscoMessage::Pong { tx_id, src })
         }
         DISCO_TYPE_CALL_ME_MAYBE => {
-            if ver != 0 || body.is_empty() || body.len() % 18 != 0 {
+            if ver != 0 || body.is_empty() || !body.len().is_multiple_of(18) {
                 return Some(DiscoMessage::CallMeMaybe {
                     my_number: Vec::new(),
                 });
             }
             let mut my_number = Vec::with_capacity(body.len() / 18);
-            for chunk in body.chunks_exact(18) {
+            for chunk in body.as_chunks::<18>().0 {
                 let addr = wire18_to_socket_addr(chunk);
                 if addr.port() > 0 && !addr.ip().is_unspecified() {
                     my_number.push(addr);
@@ -494,10 +494,11 @@ pub fn is_local_host_ip(ip: IpAddr) -> bool {
         while !cur.is_null() {
             let ifa = &*cur;
             if (ifa.ifa_flags as i32 & libc::IFF_UP) != 0 && !ifa.ifa_addr.is_null() {
-                let fam = (*ifa.ifa_addr).sa_family as i32;
+                let fam = std::ptr::addr_of!((*ifa.ifa_addr).sa_family).read_unaligned() as i32;
                 match ip {
                     IpAddr::V4(v4) if fam == libc::AF_INET => {
-                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let sin =
+                            std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in);
                         let addr_v4 = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                         if addr_v4 == v4 {
                             found = true;
@@ -505,7 +506,8 @@ pub fn is_local_host_ip(ip: IpAddr) -> bool {
                         }
                     }
                     IpAddr::V6(v6) if fam == libc::AF_INET6 => {
-                        let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                        let sin6 =
+                            std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in6);
                         let addr_v6 = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
                         if addr_v6 == v6 {
                             found = true;
@@ -518,7 +520,7 @@ pub fn is_local_host_ip(ip: IpAddr) -> bool {
             cur = ifa.ifa_next;
         }
         libc::freeifaddrs(ifap);
-        return found;
+        found
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -550,8 +552,9 @@ fn enumerate_unix_ifaddrs_ipv4(exclude_tun_ip: Option<Ipv4Addr>) -> Vec<Ipv4Addr
                     true
                 };
 
-                if name_ok && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
-                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                let fam = std::ptr::addr_of!((*ifa.ifa_addr).sa_family).read_unaligned() as i32;
+                if name_ok && fam == libc::AF_INET {
+                    let sin = std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in);
                     let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                     if is_usable_lan_ipv4(ip, exclude_tun_ip) && !out.contains(&ip) {
                         out.push(ip);
