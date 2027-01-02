@@ -1,25 +1,25 @@
 import React, { useEffect, useState } from 'react';
 import { RotateCcw, Save } from 'lucide-react';
-import type {
-  ClientDownloadItem,
-  ClientDownloadPlatform,
-  ClientDownloadsConfig,
+import {
+  NEXUSWAN_VERSION,
+  sanitizeHttpUrl,
+  type ClientDownloadItem,
+  type ClientDownloadPlatform,
+  type ClientDownloadsConfig,
 } from '@nexuswan/shared';
 import { Badge, Button, Input, useToast } from '@nexuswan/ui';
 import { extractErrorMessage } from '../../components/PageHeader';
 import { useAuth } from '../../context/AuthContext';
 
-const DEFAULT_CLIENT_VERSION = '0.1.6';
-
 const BUILTIN_DEFAULT_URLS: Record<string, string> = {
-  'linux-deb-cli-x64': `/downloads/linux-amd64/nexuswan-cli_${DEFAULT_CLIENT_VERSION}_amd64.deb`,
-  'linux-deb-gui-x64': `/downloads/linux-amd64/nexuswan-client_${DEFAULT_CLIENT_VERSION}_amd64.deb`,
-  'linux-openwrt-x64': `/downloads/linux-amd64/nexuswan-cli-${DEFAULT_CLIENT_VERSION}-linux-amd64.tar.gz`,
-  'macos-dmg-arm64': `/downloads/macos-arm64/NexusWAN-${DEFAULT_CLIENT_VERSION}-macos-arm64.dmg`,
-  'macos-pkg-arm64': `/downloads/macos-arm64/NexusWAN-${DEFAULT_CLIENT_VERSION}-macos-arm64.pkg`,
-  'macos-dmg-intel': `/downloads/macos-x86_64/NexusWAN-${DEFAULT_CLIENT_VERSION}-macos-x86_64.dmg`,
-  'macos-pkg-intel': `/downloads/macos-x86_64/NexusWAN-${DEFAULT_CLIENT_VERSION}-macos-x86_64.pkg`,
-  'android-apk-arm64': `/downloads/android/NexusWAN-${DEFAULT_CLIENT_VERSION}-android.apk`,
+  'linux-deb-cli-x64': `/downloads/linux-amd64/nexuswan-cli_${NEXUSWAN_VERSION}_amd64.deb`,
+  'linux-deb-gui-x64': `/downloads/linux-amd64/nexuswan-client_${NEXUSWAN_VERSION}_amd64.deb`,
+  'linux-openwrt-x64': `/downloads/linux-amd64/nexuswan-cli-${NEXUSWAN_VERSION}-linux-amd64.tar.gz`,
+  'macos-dmg-arm64': `/downloads/macos-arm64/NexusWAN-${NEXUSWAN_VERSION}-macos-arm64.dmg`,
+  'macos-pkg-arm64': `/downloads/macos-arm64/NexusWAN-${NEXUSWAN_VERSION}-macos-arm64.pkg`,
+  'macos-dmg-intel': `/downloads/macos-x86_64/NexusWAN-${NEXUSWAN_VERSION}-macos-x86_64.dmg`,
+  'macos-pkg-intel': `/downloads/macos-x86_64/NexusWAN-${NEXUSWAN_VERSION}-macos-x86_64.pkg`,
+  'android-apk-arm64': `/downloads/android/NexusWAN-${NEXUSWAN_VERSION}-android.apk`,
 };
 
 const PLATFORM_TITLES: Array<{ key: ClientDownloadPlatform; title: string }> = [
@@ -41,7 +41,7 @@ export function ClientDownloadsEditor({
   const { api } = useAuth();
   const toast = useToast();
 
-  const [version, setVersion] = useState(config.version || '0.1.0');
+  const [version, setVersion] = useState(config.version || NEXUSWAN_VERSION);
   const [dockerImage, setDockerImage] = useState(
     config.docker_client_image || 'ghcr.io/nexuswan/nexuswan-client:latest',
   );
@@ -49,7 +49,7 @@ export function ClientDownloadsEditor({
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    setVersion(config.version || '0.1.0');
+    setVersion(config.version || NEXUSWAN_VERSION);
     setDockerImage(config.docker_client_image || 'ghcr.io/nexuswan/nexuswan-client:latest');
     setItems(config.items || []);
   }, [config]);
@@ -70,6 +70,13 @@ export function ClientDownloadsEditor({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canEdit) return;
+    for (const it of items) {
+      const trimmedUrl = (it.url || '').trim();
+      if (trimmedUrl && !sanitizeHttpUrl(trimmedUrl)) {
+        toast.error(`「${it.label}」下载链接仅支持 http(s):// 或站内 /... 路径`);
+        return;
+      }
+    }
     setSaving(true);
     try {
       const updated = await api.updateClientDownloads({
@@ -113,7 +120,7 @@ export function ClientDownloadsEditor({
             value={version}
             disabled={!canEdit}
             onChange={(e) => setVersion(e.target.value)}
-            placeholder="0.1.0"
+            placeholder={NEXUSWAN_VERSION}
             required
           />
         </div>

@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import type { SiteBrandingConfig } from '@nexuswan/shared';
+import { sanitizeImageUrl, type SiteBrandingConfig } from '@nexuswan/shared';
 import { useTheme } from '@nexuswan/ui';
 import { useAuth } from './AuthContext';
 
@@ -96,9 +96,11 @@ export function BrandingProvider({ children }: { children: React.ReactNode }) {
   }, [applyBranding, subscribeSSE]);
 
   const effectiveSiteName = branding.site_name.trim() || 'NexusWAN';
-  const effectiveLogoUrl = branding.logo_url.trim() || DEFAULT_LOGO_PATH;
-  const effectiveFaviconUrl =
-    branding.favicon_url.trim() || branding.logo_url.trim() || DEFAULT_FAVICON_PATH;
+  const effectiveLogoUrl = sanitizeImageUrl(branding.logo_url, DEFAULT_LOGO_PATH);
+  const effectiveFaviconUrl = sanitizeImageUrl(
+    branding.favicon_url.trim() || branding.logo_url.trim(),
+    DEFAULT_FAVICON_PATH,
+  );
 
   // Sync browser tab title & <link rel="icon">
   useEffect(() => {

@@ -1,4 +1,5 @@
 import { NexusAPIClient } from './api-client';
+import { shouldDefaultToHttp } from './formatters';
 import type {
   ClientCompiledFirewallRule,
   ClientDERPRelaySpec,
@@ -8,6 +9,61 @@ import type {
   DriverType,
   LANPeerDirectoryEntry,
 } from './types';
+
+export const NEXUSWAN_VERSION = '0.1.6';
+
+export interface TunnelLiveMetrics {
+  connected: boolean;
+  profile_id: string | null;
+  interface_name: string | null;
+  assigned_ip: string | null;
+  driver_type?: string;
+  uptime_sec: number;
+  rx_bytes: number;
+  tx_bytes: number;
+  rx_bps: number;
+  tx_bps: number;
+  last_handshake_ago_sec: number | null;
+  handshake_rtt_ms: number | null;
+  packet_loss_pct: number;
+  disco_public_key?: string | null;
+  discovered_endpoints?: string[];
+  derp_connected?: boolean;
+  p2p_direct_peers?: number;
+}
+
+export interface PeerPingResult {
+  address: string;
+  reachable: boolean;
+  latency_ms: number | null;
+}
+
+export function createEmptyTunnelMetrics(): TunnelLiveMetrics {
+  return {
+    connected: false,
+    profile_id: null,
+    interface_name: null,
+    assigned_ip: null,
+    uptime_sec: 0,
+    rx_bytes: 0,
+    tx_bytes: 0,
+    rx_bps: 0,
+    tx_bps: 0,
+    last_handshake_ago_sec: null,
+    handshake_rtt_ms: null,
+    packet_loss_pct: 0,
+  };
+}
+
+export const PEER_QUOTA_STATUS_META: Record<
+  string,
+  { label: string; tone: 'success' | 'warning' | 'danger' | 'neutral' }
+> = {
+  active: { label: '正常生效', tone: 'success' },
+  suspended_quota: { label: '流量耗尽停机', tone: 'danger' },
+  suspended_expired: { label: '订阅到期停机', tone: 'warning' },
+  disabled: { label: '已被管理员禁用', tone: 'danger' },
+};
 
 /**
  * Persisted client tunnel profile metadata shared across Desktop (Tauri) and Mobile (React Native).
@@ -105,27 +161,36 @@ export function mergePreservedMeshPeerEndpoints(
 }
 
 export function generateProfileId(): string {
+  const cryptoObj = (globalThis as { crypto?: { getRandomValues?: (arr: Uint8Array) => Uint8Array } })
+    .crypto;
+  if (cryptoObj?.getRandomValues) {
+    const bytes = new Uint8Array(6);
+    cryptoObj.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `prf_${Date.now().toString(36)}_${hex}`;
+  }
   const rand = Math.random().toString(36).slice(2, 10);
   return `prf_${Date.now().toString(36)}_${rand}`;
 }
 
 /**
  * Normalizes a user-entered control-plane address:
- * - Defaults bare IPv4 / localhost addresses (e.g. `192.168.100.104:8090`) to `http://`
- * - Defaults bare domain names (e.g. `wan.example.com`) to `https://`
+ * - Defaults localhost and bare IPv4/IPv6 addresses (e.g. `192.168.100.104:8090`, `119.23.249.87:8090`) to `http://` (unless `:443`)
+ * - Defaults bare domain names (e.g. `wan.example.com`) to `https://` (unless `:80`/`:8080`/`:8090`)
+ * - Rejects non-`http(s)://` schemes and strips `#fragment` / `?query`
  */
 export function normalizeServerUrl(raw: string): string {
-  const trimmed = raw.trim().replace(/\/+$/, '');
+  let trimmed = raw.replace(/[\r\n\0]+/g, '').trim();
   if (!trimmed) return '';
-  if (!/^https?:\/\//i.test(trimmed)) {
-    const hostPart = trimmed.split('/')[0]?.split(':')[0] ?? '';
-    const isLocalOrIpv4 =
-      hostPart === 'localhost' ||
-      /^(\d{1,3}\.){3}\d{1,3}$/.test(hostPart) ||
-      hostPart.startsWith('[');
-    return `${isLocalOrIpv4 ? 'http' : 'https'}://${trimmed}`;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    if (!/^https?:\/\//i.test(trimmed)) {
+      return '';
+    }
+  } else {
+    const scheme = shouldDefaultToHttp(trimmed) ? 'http' : 'https';
+    trimmed = `${scheme}://${trimmed}`;
   }
-  return trimmed;
+  return trimmed.split('#')[0].split('?')[0].replace(/\/+$/, '');
 }
 
 function parseQueryParams(queryString: string): Record<string, string> {

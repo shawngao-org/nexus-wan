@@ -55,15 +55,19 @@ export function SystemPage() {
 
   const canModifySys = can('/system', Privileges.SysModify);
 
-  const initialTab = ((): SystemTab => {
+  const resolveTabFromQuery = useCallback((): SystemTab => {
     const q = searchParams.get('tab');
     if (q === 'branding' || q === 'settings' || q === 'downloads' || q === 'audit' || q === 'webhooks') {
       return q;
     }
     return 'branding';
-  })();
+  }, [searchParams]);
 
-  const [tab, setTabState] = useState<SystemTab>(initialTab);
+  const [tab, setTabState] = useState<SystemTab>(resolveTabFromQuery);
+
+  useEffect(() => {
+    setTabState(resolveTabFromQuery());
+  }, [resolveTabFromQuery]);
 
   const setTab = (next: SystemTab) => {
     setTabState(next);

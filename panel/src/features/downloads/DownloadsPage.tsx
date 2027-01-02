@@ -11,7 +11,10 @@ import {
   Terminal,
 } from 'lucide-react';
 import {
+  NEXUSWAN_VERSION,
   Privileges,
+  sanitizeHttpUrl,
+  shellSingleQuote,
   type ClientDownloadItem,
   type ClientDownloadPlatform,
   type ClientDownloadsConfig,
@@ -48,19 +51,20 @@ function detectVisitorPlatform(): ClientDownloadPlatform | null {
 }
 
 function resolveFullDownloadUrl(rawUrl: string, origin: string): string {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return '';
-  if (trimmed.startsWith('/')) {
-    return `${origin.replace(/\/$/, '')}${trimmed}`;
+  const safe = sanitizeHttpUrl(rawUrl);
+  if (!safe) return '';
+  if (safe.startsWith('/')) {
+    return `${origin.replace(/\/$/, '')}${safe}`;
   }
-  return trimmed;
+  return safe;
 }
 
 function extractFilename(url: string, fallback: string): string {
   try {
     const clean = url.split('?')[0].split('#')[0];
-    const last = clean.substring(clean.lastIndexOf('/') + 1);
-    return last || fallback;
+    const last = decodeURIComponent(clean.substring(clean.lastIndexOf('/') + 1));
+    const safeName = last.replace(/[^a-zA-Z0-9._+-]/g, '');
+    return safeName && safeName !== '.' && safeName !== '..' ? safeName : fallback;
   } catch {
     return fallback;
   }
@@ -183,7 +187,11 @@ export function DownloadsPage() {
   }, [loadDownloads]);
 
   const items = config?.items || [];
-  const dockerImage = config?.docker_client_image || 'ghcr.io/nexuswan/nexuswan-client:latest';
+  const dockerImage = (
+    config?.docker_client_image || 'ghcr.io/nexuswan/nexuswan-client:latest'
+  )
+    .replace(/[\r\n\0]+/g, '')
+    .trim();
 
   // Partition items cleanly by platform & architecture
   const debX64 = items.filter((i) => i.platform === 'linux' && i.variant === 'debian_ubuntu' && i.arch.includes('x64'));
@@ -200,13 +208,16 @@ export function DownloadsPage() {
     items.find((i) => i.id === 'linux-deb-cli-x64')?.url || '',
     origin,
   );
-  const debCliFilename = extractFilename(debCliX64Url, 'nexuswan-cli_0.1.0_amd64.deb');
+  const debCliFilename = extractFilename(
+    debCliX64Url,
+    `nexuswan-cli_${NEXUSWAN_VERSION}_amd64.deb`,
+  );
 
   const debianQuickInstallCmd = useMemo(() => {
     const dlLine = debCliX64Url
-      ? `curl -fLO '${debCliX64Url}'\nsudo dpkg -i ${debCliFilename}`
+      ? `curl -fLO ${shellSingleQuote(debCliX64Url)}\nsudo dpkg -i ${shellSingleQuote(debCliFilename)}`
       : `# 下载对应架构的 .deb 安装包后执行：\nsudo dpkg -i nexuswan-cli_*.deb`;
-    return `${dlLine}\n\n# 方式 1：使用面板生成的接入链接一键入网（自动开启开机自连）\nsudo nexuswan join 'nexuswan://enroll?server=...' \n\n# 方式 2：使用面板账号密码登录选网\nsudo nexuswan login --server ${origin} --user <用户名>`;
+    return `${dlLine}\n\n# 方式 1：使用面板生成的接入链接一键入网（自动开启开机自连）\nsudo nexuswan join 'nexuswan://enroll?server=...'\n\n# 方式 2：使用面板账号密码登录选网\nsudo nexuswan login --server ${shellSingleQuote(origin)} --user <用户名>`;
   }, [debCliFilename, debCliX64Url, origin]);
 
   const openwrtQuickInstallCmd = useMemo(() => {
@@ -216,26 +227,28 @@ export function DownloadsPage() {
     );
     const owFile = extractFilename(owX64Url, 'nexuswan-cli-linux.tar.gz');
     if (owFile.endsWith('.ipk')) {
-      return `opkg update && opkg install kmod-tun ip-full\nwget -O /tmp/${owFile} '${owX64Url || 'https://.../nexuswan.ipk'}'\nopkg install /tmp/${owFile}\n\n# 注册并启动专网连接\nnexuswan join 'nexuswan://enroll?server=...'`;
+      const targetUrl = owX64Url || 'https://.../nexuswan.ipk';
+      return `opkg update && opkg install kmod-tun ip-full\nwget -O /tmp/${owFile} ${shellSingleQuote(targetUrl)}\nopkg install /tmp/${owFile}\n\n# 注册并启动专网连接\nnexuswan join 'nexuswan://enroll?server=...'`;
     }
-    return `# 1. 确保已安装 TUN 虚拟网卡模块\nopkg update && opkg install kmod-tun ip-full ca-bundle\n\n# 2. 下载并解压静态二进制至系统目录\nwget -O /tmp/${owFile} '${owX64Url || `${origin}/downloads/openwrt/nexuswan-cli.tar.gz`}'\ntar -xzf /tmp/${owFile} -C /tmp/\ninstall -m 0755 /tmp/nexuswan /usr/bin/nexuswan\ninstall -m 0755 /tmp/nexuswan-daemon /usr/sbin/nexuswan-daemon\n\n# 3. 写入 OpenWrt procd 开机自启服务并启动\ncat << 'EOF' > /etc/init.d/nexuswan\n#!/bin/sh /etc/rc.common\nSTART=95\nUSE_PROCD=1\nstart_service() {\n  procd_open_instance\n  procd_set_param command /usr/sbin/nexuswan-daemon\n  procd_set_param respawn\n  procd_close_instance\n}\nEOF\nchmod +x /etc/init.d/nexuswan && /etc/init.d/nexuswan enable && /etc/init.d/nexuswan start\n\n# 4. 使用接入链接一键入网\nnexuswan join 'nexuswan://enroll?server=...'`;
+    const targetUrl = owX64Url || `${origin}/downloads/openwrt/nexuswan-cli.tar.gz`;
+    return `# 1. 确保已安装 TUN 虚拟网卡模块\nopkg update && opkg install kmod-tun ip-full ca-bundle\n\n# 2. 下载并解压静态二进制至系统目录\nwget -O /tmp/${owFile} ${shellSingleQuote(targetUrl)}\ntar -xzf /tmp/${owFile} -C /tmp/\ninstall -m 0755 /tmp/nexuswan /usr/bin/nexuswan\ninstall -m 0755 /tmp/nexuswan-daemon /usr/sbin/nexuswan-daemon\n\n# 3. 写入 OpenWrt procd 开机自启服务并启动\ncat << 'EOF' > /etc/init.d/nexuswan\n#!/bin/sh /etc/rc.common\nSTART=95\nUSE_PROCD=1\nstart_service() {\n  procd_open_instance\n  procd_set_param command /usr/sbin/nexuswan-daemon\n  procd_set_param respawn\n  procd_close_instance\n}\nEOF\nchmod +x /etc/init.d/nexuswan && /etc/init.d/nexuswan enable && /etc/init.d/nexuswan start\n\n# 4. 使用接入链接一键入网\nnexuswan join 'nexuswan://enroll?server=...'`;
   }, [items, origin]);
 
   const dockerHostSnippet = useMemo(() => {
     if (dockerMode === 'compose') {
-      return `services:\n  nexuswan-client:\n    image: ${dockerImage}\n    container_name: nexuswan-client\n    restart: unless-stopped\n    network_mode: host\n    cap_add:\n      - NET_ADMIN\n      - NET_RAW\n    devices:\n      - /dev/net/tun:/dev/net/tun\n    volumes:\n      - nexuswan_state:/var/lib/nexuswan\n    environment:\n      # 可选：首次启动自动核销一次性接入链接并建立隧道\n      NEXUS_ENROLL_URI: "nexuswan://enroll?server=..."\n\nvolumes:\n  nexuswan_state:`;
+      return `services:\n  nexuswan-client:\n    image: ${JSON.stringify(dockerImage)}\n    container_name: nexuswan-client\n    restart: unless-stopped\n    network_mode: host\n    cap_add:\n      - NET_ADMIN\n      - NET_RAW\n    devices:\n      - /dev/net/tun:/dev/net/tun\n    volumes:\n      - nexuswan_state:/var/lib/nexuswan\n    environment:\n      # 可选：首次启动自动核销一次性接入链接并建立隧道\n      NEXUS_ENROLL_URI: "nexuswan://enroll?server=..."\n\nvolumes:\n  nexuswan_state:`;
     }
-    return `docker run -d \\\n  --name nexuswan-client \\\n  --restart unless-stopped \\\n  --network host \\\n  --cap-add NET_ADMIN \\\n  --cap-add NET_RAW \\\n  --device /dev/net/tun:/dev/net/tun \\\n  -v nexuswan_state:/var/lib/nexuswan \\\n  -e NEXUS_ENROLL_URI="nexuswan://enroll?server=..." \\\n  ${dockerImage}`;
+    return `docker run -d \\\n  --name nexuswan-client \\\n  --restart unless-stopped \\\n  --network host \\\n  --cap-add NET_ADMIN \\\n  --cap-add NET_RAW \\\n  --device /dev/net/tun:/dev/net/tun \\\n  -v nexuswan_state:/var/lib/nexuswan \\\n  -e NEXUS_ENROLL_URI="nexuswan://enroll?server=..." \\\n  ${shellSingleQuote(dockerImage)}`;
   }, [dockerImage, dockerMode]);
 
   const dockerBridgeGatewaySnippet = useMemo(() => {
     if (dockerMode === 'compose') {
-      return `services:\n  nexuswan-client:\n    image: ${dockerImage}\n    container_name: nexuswan-client\n    hostname: nexuswan-docker\n    restart: unless-stopped\n    cap_add:\n      - NET_ADMIN\n      - NET_RAW\n    devices:\n      - /dev/net/tun:/dev/net/tun\n    volumes:\n      - nexuswan_state:/var/lib/nexuswan\n    environment:\n      NEXUS_ENROLL_URI: "nexuswan://enroll?server=..."\n\nvolumes:\n  nexuswan_state:`;
+      return `services:\n  nexuswan-client:\n    image: ${JSON.stringify(dockerImage)}\n    container_name: nexuswan-client\n    hostname: nexuswan-docker\n    restart: unless-stopped\n    cap_add:\n      - NET_ADMIN\n      - NET_RAW\n    devices:\n      - /dev/net/tun:/dev/net/tun\n    volumes:\n      - nexuswan_state:/var/lib/nexuswan\n    environment:\n      NEXUS_ENROLL_URI: "nexuswan://enroll?server=..."\n\nvolumes:\n  nexuswan_state:`;
     }
-    return `docker run -d \\\n  --name nexuswan-client \\\n  --hostname nexuswan-docker \\\n  --restart unless-stopped \\\n  --cap-add NET_ADMIN \\\n  --cap-add NET_RAW \\\n  --device /dev/net/tun:/dev/net/tun \\\n  -v nexuswan_state:/var/lib/nexuswan \\\n  -e NEXUS_ENROLL_URI="nexuswan://enroll?server=..." \\\n  ${dockerImage}`;
+    return `docker run -d \\\n  --name nexuswan-client \\\n  --hostname nexuswan-docker \\\n  --restart unless-stopped \\\n  --cap-add NET_ADMIN \\\n  --cap-add NET_RAW \\\n  --device /dev/net/tun:/dev/net/tun \\\n  -v nexuswan_state:/var/lib/nexuswan \\\n  -e NEXUS_ENROLL_URI="nexuswan://enroll?server=..." \\\n  ${shellSingleQuote(dockerImage)}`;
   }, [dockerImage, dockerMode]);
 
-  const dockerOpsCommands = `# 查看容器内守护进程、分配虚拟 IP、实时速率与子网路由状态\ndocker exec nexuswan-client nexuswan status\n\n# 若启动容器时未配置 NEXUS_ENROLL_URI，可随时在运行中手动接入专网\ndocker exec nexuswan-client nexuswan join 'nexuswan://enroll?server=...'\n\n# 或使用面板账号密码交互式登录选网（支持两步验证）\ndocker exec -it nexuswan-client nexuswan login --server ${origin} --user <用户名>\n\n# 探测同专网其他在线设备连通性与延迟\ndocker exec nexuswan-client nexuswan peers --ping`;
+  const dockerOpsCommands = `# 查看容器内守护进程、分配虚拟 IP、实时速率与子网路由状态\ndocker exec nexuswan-client nexuswan status\n\n# 若启动容器时未配置 NEXUS_ENROLL_URI，可随时在运行中手动接入专网\ndocker exec nexuswan-client nexuswan join 'nexuswan://enroll?server=...'\n\n# 或使用面板账号密码交互式登录选网（支持两步验证）\ndocker exec -it nexuswan-client nexuswan login --server ${shellSingleQuote(origin)} --user <用户名>\n\n# 探测同专网其他在线设备连通性与延迟\ndocker exec nexuswan-client nexuswan peers --ping`;
 
   const showLinux = platformTab === 'all' || platformTab === 'linux';
   const showMacos = platformTab === 'all' || platformTab === 'macos';

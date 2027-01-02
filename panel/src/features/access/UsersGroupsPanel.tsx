@@ -2,9 +2,13 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Plus, RotateCcw, Search, Settings2, Trash2, Users } from 'lucide-react';
 import {
   Privileges,
+  bytesToGbInput,
   formatBytes,
   formatDateTime,
   formatRateLimitKbps,
+  gbInputToBytes,
+  kbpsToMbpsInput,
+  mbpsInputToKbps,
   type PageResult,
   type QuotaTemplate,
   type UserGroup,
@@ -29,8 +33,6 @@ import {
 } from '@nexuswan/ui';
 import { extractErrorMessage } from '../../components/PageHeader';
 import { useAuth } from '../../context/AuthContext';
-
-const GB_BYTES = 1024 * 1024 * 1024;
 
 // ============================================================================
 // Users & Quotas Management Sub-Panel
@@ -96,9 +98,9 @@ export function UsersSubPanel({ groups }: { groups: UserGroup[] }) {
     if (firstWithTpl?.default_quota_template) {
       const tpl = firstWithTpl.default_quota_template;
       setNewMaxDevices(String(tpl.max_devices));
-      setNewTrafficGB(String(Math.round(tpl.traffic_limit_bytes / GB_BYTES)));
-      setNewUpMbps(String(Math.round(tpl.default_up_kbps / 1024)));
-      setNewDownMbps(String(Math.round(tpl.default_down_kbps / 1024)));
+      setNewTrafficGB(bytesToGbInput(tpl.traffic_limit_bytes));
+      setNewUpMbps(kbpsToMbpsInput(tpl.default_up_kbps));
+      setNewDownMbps(kbpsToMbpsInput(tpl.default_down_kbps));
       if (tpl.valid_days) setNewValidDays(String(tpl.valid_days));
     }
   };
@@ -115,10 +117,10 @@ export function UsersSubPanel({ groups }: { groups: UserGroup[] }) {
         username: newUsername.trim(),
         password: newPassword,
         group_ids: newGroupIds,
-        max_devices: Number(newMaxDevices) || 0,
-        traffic_limit_bytes: Math.round((Number(newTrafficGB) || 0) * GB_BYTES),
-        default_up_kbps: Math.round((Number(newUpMbps) || 0) * 1024),
-        default_down_kbps: Math.round((Number(newDownMbps) || 0) * 1024),
+        max_devices: Math.max(0, Math.trunc(Number(newMaxDevices) || 0)),
+        traffic_limit_bytes: gbInputToBytes(newTrafficGB),
+        default_up_kbps: mbpsInputToKbps(newUpMbps),
+        default_down_kbps: mbpsInputToKbps(newDownMbps),
         expires_at: expiresAt,
       });
       setCreateOpen(false);
@@ -141,9 +143,9 @@ export function UsersSubPanel({ groups }: { groups: UserGroup[] }) {
     setEditResetMFA(false);
     setEditGroupIds((u.groups || []).map((g) => g.id));
     setEditMaxDevices(String(u.quota?.max_devices ?? 3));
-    setEditTrafficGB(String(Math.round((u.quota?.traffic_limit_bytes || 0) / GB_BYTES)));
-    setEditUpMbps(String(Math.round((u.quota?.default_up_kbps || 0) / 1024)));
-    setEditDownMbps(String(Math.round((u.quota?.default_down_kbps || 0) / 1024)));
+    setEditTrafficGB(bytesToGbInput(u.quota?.traffic_limit_bytes));
+    setEditUpMbps(kbpsToMbpsInput(u.quota?.default_up_kbps));
+    setEditDownMbps(kbpsToMbpsInput(u.quota?.default_down_kbps));
     setEditExpiryDate(u.quota?.expires_at ? u.quota.expires_at.slice(0, 10) : '');
   };
 
@@ -151,6 +153,7 @@ export function UsersSubPanel({ groups }: { groups: UserGroup[] }) {
     e.preventDefault();
     if (!selectedUser) return;
     setSavingUser(true);
+    let userUpdated = false;
     try {
       await api.updateUser(selectedUser.id, {
         status: editActive ? 'active' : 'disabled',
@@ -158,12 +161,13 @@ export function UsersSubPanel({ groups }: { groups: UserGroup[] }) {
         reset_mfa: editResetMFA || undefined,
         group_ids: editGroupIds,
       });
+      userUpdated = true;
 
       await api.updateUserQuota(selectedUser.id, {
-        max_devices: Number(editMaxDevices) || 0,
-        traffic_limit_bytes: Math.round((Number(editTrafficGB) || 0) * GB_BYTES),
-        default_up_kbps: Math.round((Number(editUpMbps) || 0) * 1024),
-        default_down_kbps: Math.round((Number(editDownMbps) || 0) * 1024),
+        max_devices: Math.max(0, Math.trunc(Number(editMaxDevices) || 0)),
+        traffic_limit_bytes: gbInputToBytes(editTrafficGB),
+        default_up_kbps: mbpsInputToKbps(editUpMbps),
+        default_down_kbps: mbpsInputToKbps(editDownMbps),
         expires_at: editExpiryDate ? new Date(`${editExpiryDate}T23:59:59Z`).toISOString() : undefined,
         clear_expires_at: editExpiryDate === '',
       });
@@ -172,6 +176,9 @@ export function UsersSubPanel({ groups }: { groups: UserGroup[] }) {
       await loadUsers();
       toast.success('用户与配额设置已保存');
     } catch (err) {
+      if (userUpdated) {
+        await loadUsers();
+      }
       toast.error('保存失败', extractErrorMessage(err));
     } finally {
       setSavingUser(false);
@@ -401,6 +408,7 @@ export function UsersSubPanel({ groups }: { groups: UserGroup[] }) {
             <Input
               type="number"
               min={0}
+              step="any"
               label="流量上限 (GB, 0=不限)"
               value={newTrafficGB}
               onChange={(e) => setNewTrafficGB(e.target.value)}
@@ -418,6 +426,7 @@ export function UsersSubPanel({ groups }: { groups: UserGroup[] }) {
             <Input
               type="number"
               min={0}
+              step="any"
               label="默认上行 (Mbps, 0=不限)"
               value={newUpMbps}
               onChange={(e) => setNewUpMbps(e.target.value)}
@@ -425,6 +434,7 @@ export function UsersSubPanel({ groups }: { groups: UserGroup[] }) {
             <Input
               type="number"
               min={0}
+              step="any"
               label="默认下行 (Mbps, 0=不限)"
               value={newDownMbps}
               onChange={(e) => setNewDownMbps(e.target.value)}
@@ -500,6 +510,7 @@ export function UsersSubPanel({ groups }: { groups: UserGroup[] }) {
               <Input
                 type="number"
                 min={0}
+                step="any"
                 label="周期流量上限 (GB, 0=不限)"
                 value={editTrafficGB}
                 onChange={(e) => setEditTrafficGB(e.target.value)}
@@ -510,6 +521,7 @@ export function UsersSubPanel({ groups }: { groups: UserGroup[] }) {
               <Input
                 type="number"
                 min={0}
+                step="any"
                 label="默认上行限速 (Mbps)"
                 value={editUpMbps}
                 onChange={(e) => setEditUpMbps(e.target.value)}
@@ -517,6 +529,7 @@ export function UsersSubPanel({ groups }: { groups: UserGroup[] }) {
               <Input
                 type="number"
                 min={0}
+                step="any"
                 label="默认下行限速 (Mbps)"
                 value={editDownMbps}
                 onChange={(e) => setEditDownMbps(e.target.value)}
@@ -599,9 +612,9 @@ export function GroupsSubPanel({
       const tpl = g.default_quota_template;
       setEnableTpl(Boolean(tpl));
       setTplDevices(String(tpl?.max_devices ?? 3));
-      setTplTrafficGB(String(Math.round((tpl?.traffic_limit_bytes || 0) / GB_BYTES)));
-      setTplUpMbps(String(Math.round((tpl?.default_up_kbps || 0) / 1024)));
-      setTplDownMbps(String(Math.round((tpl?.default_down_kbps || 0) / 1024)));
+      setTplTrafficGB(bytesToGbInput(tpl?.traffic_limit_bytes));
+      setTplUpMbps(kbpsToMbpsInput(tpl?.default_up_kbps));
+      setTplDownMbps(kbpsToMbpsInput(tpl?.default_down_kbps));
       setTplDays(String(tpl?.valid_days ?? 30));
     } else {
       setEditingGroup(null);
@@ -619,11 +632,11 @@ export function GroupsSubPanel({
     try {
       const tpl: QuotaTemplate | null = enableTpl
         ? {
-            max_devices: Number(tplDevices) || 0,
-            traffic_limit_bytes: Math.round((Number(tplTrafficGB) || 0) * GB_BYTES),
-            default_up_kbps: Math.round((Number(tplUpMbps) || 0) * 1024),
-            default_down_kbps: Math.round((Number(tplDownMbps) || 0) * 1024),
-            valid_days: Number(tplDays) || 0,
+            max_devices: Math.max(0, Math.trunc(Number(tplDevices) || 0)),
+            traffic_limit_bytes: gbInputToBytes(tplTrafficGB),
+            default_up_kbps: mbpsInputToKbps(tplUpMbps),
+            default_down_kbps: mbpsInputToKbps(tplDownMbps),
+            valid_days: Math.max(0, Math.trunc(Number(tplDays) || 0)),
           }
         : null;
 
@@ -778,6 +791,7 @@ export function GroupsSubPanel({
               <Input
                 type="number"
                 min={0}
+                step="any"
                 label="流量上限 (GB)"
                 value={tplTrafficGB}
                 onChange={(e) => setTplTrafficGB(e.target.value)}
@@ -785,6 +799,7 @@ export function GroupsSubPanel({
               <Input
                 type="number"
                 min={0}
+                step="any"
                 label="默认上行 (Mbps)"
                 value={tplUpMbps}
                 onChange={(e) => setTplUpMbps(e.target.value)}
@@ -792,6 +807,7 @@ export function GroupsSubPanel({
               <Input
                 type="number"
                 min={0}
+                step="any"
                 label="默认下行 (Mbps)"
                 value={tplDownMbps}
                 onChange={(e) => setTplDownMbps(e.target.value)}

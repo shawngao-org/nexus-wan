@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Download,
   Gauge,
@@ -22,6 +22,9 @@ import {
   formatRelativeTime,
   formatThroughputBps,
   generateLocalWireGuardKeyPair,
+  kbpsToMbpsInput,
+  mbpsInputToKbps,
+  shellSingleQuote,
   type EnrollTokenCreatedResult,
   type Network,
   type PageResult,
@@ -123,6 +126,7 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
   const [savingPeer, setSavingPeer] = useState(false);
   const [trafficRange, setTrafficRange] = useState<'24h' | '7d' | '30d'>('24h');
   const [trafficPoints, setTrafficPoints] = useState<TrafficHourlyPoint[]>([]);
+  const trafficReqSeqRef = useRef(0);
 
   const [deletingPeer, setDeletingPeer] = useState<Peer | null>(null);
 
@@ -153,8 +157,8 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
   useEffect(() => {
     if (canAllocateAny && canAuditUsers) {
       api
-        .listUsers({ page: 1, page_size: 100 })
-        .then((res) => setSelectableUsers(res.items))
+        .listAllUsers()
+        .then((list) => setSelectableUsers(list))
         .catch(() => undefined);
     }
   }, [api, canAllocateAny, canAuditUsers]);
@@ -304,10 +308,20 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
       setSelectedPeer(peer);
       setEditPeerName(peer.name);
       setEditPeerActive(peer.status === 'active');
-      setEditRateUpMbps(peer.rate_up_kbps != null ? String(Math.round(peer.rate_up_kbps / 1024)) : '');
-      setEditRateDownMbps(peer.rate_down_kbps != null ? String(Math.round(peer.rate_down_kbps / 1024)) : '');
+      setEditRateUpMbps(kbpsToMbpsInput(peer.rate_up_kbps, true));
+      setEditRateDownMbps(kbpsToMbpsInput(peer.rate_down_kbps, true));
       setTrafficRange('24h');
-      api.getPeerTraffic(peer.id, '24h').then(setTrafficPoints).catch(() => setTrafficPoints([]));
+      setTrafficPoints([]);
+      trafficReqSeqRef.current += 1;
+      const reqId = trafficReqSeqRef.current;
+      api
+        .getPeerTraffic(peer.id, '24h')
+        .then((pts) => {
+          if (trafficReqSeqRef.current === reqId) setTrafficPoints(pts);
+        })
+        .catch(() => {
+          if (trafficReqSeqRef.current === reqId) setTrafficPoints([]);
+        });
     },
     [api],
   );
@@ -315,7 +329,17 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
   const handleTrafficRangeChange = (nextRange: '24h' | '7d' | '30d') => {
     setTrafficRange(nextRange);
     if (selectedPeer) {
-      api.getPeerTraffic(selectedPeer.id, nextRange).then(setTrafficPoints).catch(() => setTrafficPoints([]));
+      setTrafficPoints([]);
+      trafficReqSeqRef.current += 1;
+      const reqId = trafficReqSeqRef.current;
+      api
+        .getPeerTraffic(selectedPeer.id, nextRange)
+        .then((pts) => {
+          if (trafficReqSeqRef.current === reqId) setTrafficPoints(pts);
+        })
+        .catch(() => {
+          if (trafficReqSeqRef.current === reqId) setTrafficPoints([]);
+        });
     }
   };
 
@@ -337,10 +361,10 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
           payload.clear_rate_overrides = true;
         } else {
           if (editRateUpMbps.trim() !== '') {
-            payload.rate_up_kbps = Math.max(0, Math.round(Number(editRateUpMbps) * 1024));
+            payload.rate_up_kbps = mbpsInputToKbps(editRateUpMbps);
           }
           if (editRateDownMbps.trim() !== '') {
-            payload.rate_down_kbps = Math.max(0, Math.round(Number(editRateDownMbps) * 1024));
+            payload.rate_down_kbps = mbpsInputToKbps(editRateDownMbps);
           }
         }
       }
@@ -800,7 +824,7 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
             <span className="font-medium text-zinc-600 dark:text-zinc-300">
               1. Linux / macOS / Windows 命令行登录
             </span>
-            <CopySnippet code={`tailscale up --login-server=${browserLoginServerUrl} --accept-routes`} />
+            <CopySnippet code={`tailscale up --login-server=${shellSingleQuote(browserLoginServerUrl)} --accept-routes`} />
           </div>
           <div className="space-y-1.5">
             <span className="font-medium text-zinc-600 dark:text-zinc-300">
@@ -885,6 +909,7 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
                         <Input
                           type="number"
                           min={0}
+                          step="any"
                           label="上行限速 (Mbps)"
                           placeholder="继承配额"
                           value={editRateUpMbps}
@@ -893,6 +918,7 @@ export function PeersPanel({ network, onChanged }: { network: Network; onChanged
                         <Input
                           type="number"
                           min={0}
+                          step="any"
                           label="下行限速 (Mbps)"
                           placeholder="继承配额"
                           value={editRateDownMbps}

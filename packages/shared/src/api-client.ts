@@ -151,6 +151,10 @@ export class NexusAPIClient {
     return envelope.data as T;
   }
 
+  public refreshAccessToken(): Promise<string | null> {
+    return this.tryRefreshOnce();
+  }
+
   private async tryRefreshOnce(): Promise<string | null> {
     if (this.refreshInFlight) {
       return this.refreshInFlight;
@@ -261,11 +265,11 @@ export class NexusAPIClient {
   }
 
   public renameMyPasskey(passkeyId: string, name: string) {
-    return this.request<{ updated: boolean }>('PATCH', `/api/v1/me/passkeys/${passkeyId}`, { name });
+    return this.request<{ updated: boolean }>('PATCH', `/api/v1/me/passkeys/${encodeURIComponent(passkeyId)}`, { name });
   }
 
   public deleteMyPasskey(passkeyId: string) {
-    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/me/passkeys/${passkeyId}`);
+    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/me/passkeys/${encodeURIComponent(passkeyId)}`);
   }
 
   public logout(refreshToken?: string) {
@@ -297,7 +301,7 @@ export class NexusAPIClient {
   }
 
   public deleteMyAPIToken(tokenId: string) {
-    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/me/api-tokens/${tokenId}`);
+    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/me/api-tokens/${encodeURIComponent(tokenId)}`);
   }
 
   public redeemCode(code: string) {
@@ -314,7 +318,7 @@ export class NexusAPIClient {
   }
 
   public getNode(nodeId: string) {
-    return this.request<GatewayNode>('GET', `/api/v1/nodes/${nodeId}`);
+    return this.request<GatewayNode>('GET', `/api/v1/nodes/${encodeURIComponent(nodeId)}`);
   }
 
   public createNode(payload: { name: string; region?: string; public_host: string; traffic_multiplier?: number }) {
@@ -322,15 +326,15 @@ export class NexusAPIClient {
   }
 
   public updateNode(nodeId: string, payload: Partial<{ name: string; region: string; public_host: string; traffic_multiplier: number; status: string }>) {
-    return this.request<GatewayNode>('PATCH', `/api/v1/nodes/${nodeId}`, payload);
+    return this.request<GatewayNode>('PATCH', `/api/v1/nodes/${encodeURIComponent(nodeId)}`, payload);
   }
 
   public rotateNodeToken(nodeId: string) {
-    return this.request<NodeDeployCommands>('POST', `/api/v1/nodes/${nodeId}/rotate-token`);
+    return this.request<NodeDeployCommands>('POST', `/api/v1/nodes/${encodeURIComponent(nodeId)}/rotate-token`);
   }
 
   public deleteNode(nodeId: string) {
-    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/nodes/${nodeId}`);
+    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/nodes/${encodeURIComponent(nodeId)}`);
   }
 
   // --- Networks & Peers ---
@@ -339,7 +343,7 @@ export class NexusAPIClient {
   }
 
   public getNetwork(networkId: string) {
-    return this.request<Network>('GET', `/api/v1/networks/${networkId}`);
+    return this.request<Network>('GET', `/api/v1/networks/${encodeURIComponent(networkId)}`);
   }
 
   public createNetwork(payload: {
@@ -361,15 +365,15 @@ export class NexusAPIClient {
   }
 
   public updateNetwork(networkId: string, payload: Record<string, unknown>) {
-    return this.request<Network>('PATCH', `/api/v1/networks/${networkId}`, payload);
+    return this.request<Network>('PATCH', `/api/v1/networks/${encodeURIComponent(networkId)}`, payload);
   }
 
   public reconcileNetwork(networkId: string) {
-    return this.request<{ dispatched_to_online_agent: boolean }>('POST', `/api/v1/networks/${networkId}/reconcile`);
+    return this.request<{ dispatched_to_online_agent: boolean }>('POST', `/api/v1/networks/${encodeURIComponent(networkId)}/reconcile`);
   }
 
   public deleteNetwork(networkId: string) {
-    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/networks/${networkId}`);
+    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/networks/${encodeURIComponent(networkId)}`);
   }
 
   public listPeers(networkId: string, params?: { page?: number; page_size?: number; q?: string }) {
@@ -378,7 +382,7 @@ export class NexusAPIClient {
     if (params?.page_size) qs.set('page_size', String(params.page_size));
     if (params?.q) qs.set('q', params.q);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return this.request<PageResult<Peer>>('GET', `/api/v1/networks/${networkId}/peers${suffix}`);
+    return this.request<PageResult<Peer>>('GET', `/api/v1/networks/${encodeURIComponent(networkId)}/peers${suffix}`);
   }
 
   public createStandardPeer(networkId: string, payload: {
@@ -389,11 +393,11 @@ export class NexusAPIClient {
     owner_user_id?: string;
     requested_ip_v4?: string;
   }) {
-    return this.request<StandardPeerCreatedResult>('POST', `/api/v1/networks/${networkId}/peers`, payload);
+    return this.request<StandardPeerCreatedResult>('POST', `/api/v1/networks/${encodeURIComponent(networkId)}/peers`, payload);
   }
 
   public createEnrollToken(networkId: string, payload?: { suggested_name?: string; owner_user_id?: string; ttl_minutes?: number }) {
-    return this.request<EnrollTokenCreatedResult>('POST', `/api/v1/networks/${networkId}/peers/enroll-token`, payload || {});
+    return this.request<EnrollTokenCreatedResult>('POST', `/api/v1/networks/${encodeURIComponent(networkId)}/peers/enroll-token`, payload || {});
   }
 
   public createTailscalePreAuthKey(
@@ -402,7 +406,7 @@ export class NexusAPIClient {
   ) {
     return this.request<TailscalePreAuthKeyResult>(
       'POST',
-      `/api/v1/networks/${networkId}/tailscale/preauth-keys`,
+      `/api/v1/networks/${encodeURIComponent(networkId)}/tailscale/preauth-keys`,
       payload || {},
     );
   }
@@ -426,40 +430,40 @@ export class NexusAPIClient {
     rate_down_kbps?: number;
     clear_rate_overrides?: boolean;
   }) {
-    return this.request<Peer>('PATCH', `/api/v1/peers/${peerId}`, payload);
+    return this.request<Peer>('PATCH', `/api/v1/peers/${encodeURIComponent(peerId)}`, payload);
   }
 
   public deletePeer(peerId: string) {
-    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/peers/${peerId}`);
+    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/peers/${encodeURIComponent(peerId)}`);
   }
 
   public getPeerTraffic(peerId: string, range: '24h' | '7d' | '30d' = '24h') {
-    return this.request<TrafficHourlyPoint[]>('GET', `/api/v1/peers/${peerId}/traffic?range=${range}`);
+    return this.request<TrafficHourlyPoint[]>('GET', `/api/v1/peers/${encodeURIComponent(peerId)}/traffic?range=${encodeURIComponent(range)}`);
   }
 
   // --- Routes & Firewall ---
   public listRoutes(networkId: string) {
-    return this.request<Route[]>('GET', `/api/v1/networks/${networkId}/routes`);
+    return this.request<Route[]>('GET', `/api/v1/networks/${encodeURIComponent(networkId)}/routes`);
   }
 
   public createRoute(networkId: string, payload: { destination_cidr: string; via_peer_id?: string | null; description?: string; enabled?: boolean }) {
-    return this.request<Route>('POST', `/api/v1/networks/${networkId}/routes`, payload);
+    return this.request<Route>('POST', `/api/v1/networks/${encodeURIComponent(networkId)}/routes`, payload);
   }
 
   public updateRoute(networkId: string, routeId: string, payload: Partial<Route>) {
-    return this.request<Route>('PATCH', `/api/v1/networks/${networkId}/routes/${routeId}`, payload);
+    return this.request<Route>('PATCH', `/api/v1/networks/${encodeURIComponent(networkId)}/routes/${encodeURIComponent(routeId)}`, payload);
   }
 
   public deleteRoute(networkId: string, routeId: string) {
-    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/networks/${networkId}/routes/${routeId}`);
+    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/networks/${encodeURIComponent(networkId)}/routes/${encodeURIComponent(routeId)}`);
   }
 
   public listFirewallRules(networkId: string) {
-    return this.request<FirewallRule[]>('GET', `/api/v1/networks/${networkId}/firewall-rules`);
+    return this.request<FirewallRule[]>('GET', `/api/v1/networks/${encodeURIComponent(networkId)}/firewall-rules`);
   }
 
   public replaceFirewallRules(networkId: string, rules: Omit<FirewallRule, 'id' | 'network_id'>[]) {
-    return this.request<FirewallRule[]>('PUT', `/api/v1/networks/${networkId}/firewall-rules`, { rules });
+    return this.request<FirewallRule[]>('PUT', `/api/v1/networks/${encodeURIComponent(networkId)}/firewall-rules`, { rules });
   }
 
   // --- PVE Access Control, Users, Quotas & Redeem ---
@@ -476,11 +480,11 @@ export class NexusAPIClient {
   }
 
   public updateRole(roleId: string, payload: { comment?: string; privileges: string[] }) {
-    return this.request<Role>('PUT', `/api/v1/access/roles/${roleId}`, payload);
+    return this.request<Role>('PUT', `/api/v1/access/roles/${encodeURIComponent(roleId)}`, payload);
   }
 
   public deleteRole(roleId: string) {
-    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/access/roles/${roleId}`);
+    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/access/roles/${encodeURIComponent(roleId)}`);
   }
 
   public listGroups() {
@@ -492,11 +496,11 @@ export class NexusAPIClient {
   }
 
   public updateGroup(groupId: string, payload: Record<string, unknown>) {
-    return this.request<UserGroup>('PATCH', `/api/v1/access/groups/${groupId}`, payload);
+    return this.request<UserGroup>('PATCH', `/api/v1/access/groups/${encodeURIComponent(groupId)}`, payload);
   }
 
   public deleteGroup(groupId: string) {
-    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/access/groups/${groupId}`);
+    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/access/groups/${encodeURIComponent(groupId)}`);
   }
 
   public listACLs(params?: { path?: string; subject_type?: string; subject_id?: string }) {
@@ -513,7 +517,7 @@ export class NexusAPIClient {
   }
 
   public deleteACL(aclId: string) {
-    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/access/acls/${aclId}`);
+    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/access/acls/${encodeURIComponent(aclId)}`);
   }
 
   public listUsers(params?: { page?: number; page_size?: number; q?: string }) {
@@ -525,20 +529,32 @@ export class NexusAPIClient {
     return this.request<PageResult<UserSummary>>('GET', `/api/v1/access/users${suffix}`);
   }
 
+  public async listAllUsers(maxPages = 25): Promise<UserSummary[]> {
+    const collected: UserSummary[] = [];
+    for (let page = 1; page <= maxPages; page += 1) {
+      const res = await this.listUsers({ page, page_size: 100 });
+      collected.push(...res.items);
+      if (page >= (res.pagination?.total_pages || 1) || res.items.length === 0) {
+        break;
+      }
+    }
+    return collected;
+  }
+
   public createUser(payload: Record<string, unknown>) {
     return this.request<UserSummary>('POST', '/api/v1/access/users', payload);
   }
 
   public updateUser(userId: string, payload: Record<string, unknown>) {
-    return this.request<UserSummary>('PATCH', `/api/v1/access/users/${userId}`, payload);
+    return this.request<UserSummary>('PATCH', `/api/v1/access/users/${encodeURIComponent(userId)}`, payload);
   }
 
   public updateUserQuota(userId: string, payload: Record<string, unknown>) {
-    return this.request<UserQuota>('PATCH', `/api/v1/access/users/${userId}/quota`, payload);
+    return this.request<UserQuota>('PATCH', `/api/v1/access/users/${encodeURIComponent(userId)}/quota`, payload);
   }
 
   public resetUserTraffic(userId: string) {
-    return this.request<UserQuota>('POST', `/api/v1/access/users/${userId}/reset-traffic`);
+    return this.request<UserQuota>('POST', `/api/v1/access/users/${encodeURIComponent(userId)}/reset-traffic`);
   }
 
   public listRedeemCodes(page = 1, pageSize = 20) {
@@ -550,7 +566,7 @@ export class NexusAPIClient {
   }
 
   public deleteRedeemCode(codeId: string) {
-    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/access/redeem-codes/${codeId}`);
+    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/access/redeem-codes/${encodeURIComponent(codeId)}`);
   }
 
   // --- System Overview, Settings, Webhooks & Audit ---
@@ -591,15 +607,15 @@ export class NexusAPIClient {
   }
 
   public updateWebhook(id: string, payload: Partial<{ name: string; url: string; secret: string; events: string[]; enabled: boolean }>) {
-    return this.request<WebhookEndpoint>('PATCH', `/api/v1/system/webhooks/${id}`, payload);
+    return this.request<WebhookEndpoint>('PATCH', `/api/v1/system/webhooks/${encodeURIComponent(id)}`, payload);
   }
 
   public deleteWebhook(id: string) {
-    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/system/webhooks/${id}`);
+    return this.request<{ deleted: boolean }>('DELETE', `/api/v1/system/webhooks/${encodeURIComponent(id)}`);
   }
 
   public testWebhook(id: string) {
-    return this.request<{ delivered: boolean; remote_status_code: number }>('POST', `/api/v1/system/webhooks/${id}/test`);
+    return this.request<{ delivered: boolean; remote_status_code: number }>('POST', `/api/v1/system/webhooks/${encodeURIComponent(id)}/test`);
   }
 
   public listAuditLogs(params?: { page?: number; page_size?: number; actor?: string; action?: string; resource_path?: string }) {
@@ -619,7 +635,7 @@ export class NexusAPIClient {
   }
 
   public registerClientByLogin(networkId: string, payload: { device_name: string; device_os: string; public_key: string }) {
-    return this.request<ClientEnrollResult>('POST', `/api/v1/client/networks/${networkId}/register`, payload);
+    return this.request<ClientEnrollResult>('POST', `/api/v1/client/networks/${encodeURIComponent(networkId)}/register`, payload);
   }
 
   public syncClientTunnel(

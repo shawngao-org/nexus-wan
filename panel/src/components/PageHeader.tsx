@@ -1,5 +1,7 @@
 import React from 'react';
-import { NexusAPIError } from '@nexuswan/shared';
+import { extractErrorMessage } from '@nexuswan/shared';
+
+export { extractErrorMessage };
 
 export function PageHeader({
   title,
@@ -21,14 +23,4 @@ export function PageHeader({
       {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
     </div>
   );
-}
-
-export function extractErrorMessage(err: unknown, fallback = '操作请求失败，请稍后重试'): string {
-  if (err instanceof NexusAPIError) {
-    return err.message;
-  }
-  if (err instanceof Error && err.message) {
-    return err.message;
-  }
-  return fallback;
 }

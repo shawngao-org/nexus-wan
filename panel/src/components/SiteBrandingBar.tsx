@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Info, ShieldCheck, X } from 'lucide-react';
-import type { SiteBrandingConfig } from '@nexuswan/shared';
+import { sanitizeHttpUrl, sanitizeImageUrl, type SiteBrandingConfig } from '@nexuswan/shared';
 import { cn } from '@nexuswan/ui';
 import { DEFAULT_LOGO_PATH, useBranding } from '../context/BrandingContext';
 
@@ -13,7 +13,7 @@ export function BrandLogo({
   alt?: string;
   className?: string;
 }) {
-  const resolvedSrc = (src || '').trim() || DEFAULT_LOGO_PATH;
+  const resolvedSrc = sanitizeImageUrl(src, DEFAULT_LOGO_PATH);
   return (
     <img
       src={resolvedSrc}
@@ -29,8 +29,8 @@ export function BrandLogo({
 }
 
 function resolvePoliceFilingUrl(policeNumber: string, customUrl: string): string {
-  const trimmedUrl = customUrl.trim();
-  if (trimmedUrl) return trimmedUrl;
+  const safeCustom = sanitizeHttpUrl(customUrl);
+  if (safeCustom) return safeCustom;
   const digits = policeNumber.replace(/\D+/g, '');
   if (digits.length >= 8) {
     return `https://beian.mps.gov.cn/#/query/webSearch?code=${digits}`;
@@ -123,7 +123,7 @@ export function SiteFooter({
 
   const footerText = (active.footer_text || '').trim();
   const icpNumber = (active.icp_number || '').trim();
-  const icpHref = (active.icp_url || '').trim() || 'https://beian.miit.gov.cn/';
+  const icpHref = sanitizeHttpUrl(active.icp_url, 'https://beian.miit.gov.cn/');
   const policeNumber = (active.police_number || '').trim();
   const policeHref = resolvePoliceFilingUrl(policeNumber, active.police_url || '');
 

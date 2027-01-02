@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { cn, copyToClipboard } from './utils';
 
 // --- Button ---
@@ -13,6 +13,7 @@ export function Button({
   variant = 'primary',
   size = 'md',
   loading = false,
+  type = 'button',
   disabled,
   className,
   children,
@@ -20,6 +21,7 @@ export function Button({
 }: ButtonProps) {
   return (
     <button
+      type={type}
       disabled={disabled || loading}
       className={cn(
         'inline-flex shrink-0 cursor-pointer select-none items-center justify-center whitespace-nowrap rounded-lg font-medium transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60 active:scale-[0.98] disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50',
@@ -240,6 +242,15 @@ export function Modal({
   size?: 'md' | 'lg' | '2xl' | '4xl';
   children: React.ReactNode;
 }) {
+  useEffect(() => {
+    if (!open || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose, open]);
+
   if (!open) return null;
   return (
     <div
@@ -247,6 +258,9 @@ export function Modal({
       className="fixed inset-0 z-40 flex items-end justify-center bg-black/60 p-0 backdrop-blur-xs sm:items-center sm:p-4"
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         onClick={(e) => e.stopPropagation()}
         className={cn(
           'flex max-h-[92dvh] w-full flex-col rounded-t-2xl border border-zinc-200 bg-white shadow-2xl sm:max-h-[90vh] sm:rounded-2xl dark:border-zinc-800 dark:bg-zinc-900',
@@ -306,10 +320,22 @@ export function Drawer({
   title: string;
   children: React.ReactNode;
 }) {
+  useEffect(() => {
+    if (!open || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose, open]);
+
   if (!open) return null;
   return (
     <div onClick={onClose} className="fixed inset-0 z-40 flex justify-end bg-black/50 backdrop-blur-xs">
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         onClick={(e) => e.stopPropagation()}
         className="flex h-[100dvh] w-full max-w-md flex-col border-l border-zinc-200 bg-white p-4 shadow-2xl sm:p-6 dark:border-zinc-800 dark:bg-zinc-900"
       >
@@ -334,12 +360,24 @@ export function Drawer({
 
 export function CopySnippet({ code, className }: { code: string; className?: string }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== undefined) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
 
   const handleCopy = async () => {
     const ok = await copyToClipboard(code);
     if (ok) {
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      if (timerRef.current !== undefined) {
+        window.clearTimeout(timerRef.current);
+      }
+      timerRef.current = window.setTimeout(() => setCopied(false), 1800);
     }
   };
 

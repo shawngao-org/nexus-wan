@@ -41,14 +41,14 @@ export function AccessPage() {
       setRoles(roleList);
 
       if (canAuditUsers) {
-        const [grpList, aclList, usrPage] = await Promise.all([
+        const [grpList, aclList, allUsers] = await Promise.all([
           api.listGroups(),
           api.listACLs(),
-          api.listUsers({ page: 1, page_size: 100 }),
+          api.listAllUsers(),
         ]);
         setGroups(grpList);
         setAcls(aclList);
-        setUsers(usrPage.items);
+        setUsers(allUsers);
       }
       if (canAnyUnder('/nodes', Privileges.NodeAudit)) {
         api.listNodes().then(setNodes).catch(() => undefined);

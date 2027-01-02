@@ -100,8 +100,10 @@ export function NetworkDetailPage() {
   }, [api, navigate, networkId, toast]);
 
   useEffect(() => {
+    setLoading(true);
+    setActiveTab('peers');
     loadNetwork();
-  }, [loadNetwork]);
+  }, [loadNetwork, networkId]);
 
   const loadScopedPermissions = useCallback(async () => {
     if (!canManageLocalPerm) return;
@@ -113,12 +115,12 @@ export function NetworkDetailPage() {
       setLocalGrants(acls);
       setRoles(roleList);
       if (can('/access', Privileges.AccessUserAudit)) {
-        const [grpList, usrPage] = await Promise.all([
+        const [grpList, allUsers] = await Promise.all([
           api.listGroups(),
-          api.listUsers({ page: 1, page_size: 100 }),
+          api.listAllUsers(),
         ]);
         setGroups(grpList);
-        setUsers(usrPage.items);
+        setUsers(allUsers);
       }
     } catch {
       // Ignore optional directory lookup failure
@@ -147,6 +149,12 @@ export function NetworkDetailPage() {
     }
     return list;
   }, [canManageLocalPerm, network]);
+
+  useEffect(() => {
+    if (!availableTabs.some((t) => t.key === activeTab)) {
+      setActiveTab('peers');
+    }
+  }, [activeTab, availableTabs]);
 
   const openSettings = () => {
     if (!network) return;

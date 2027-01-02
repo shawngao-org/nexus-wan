@@ -128,6 +128,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     let es: EventSource | null = null;
     let retryTimer: number | undefined;
+    let retryDelayMs = 2000;
     let disposed = false;
 
     const connect = () => {
@@ -152,6 +153,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       };
 
       es.addEventListener('stream.ready', () => {
+        retryDelayMs = 2000;
         setSseConnected(true);
       });
 
@@ -196,9 +198,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       es.onerror = () => {
         setSseConnected(false);
         es?.close();
-        if (!disposed) {
-          retryTimer = window.setTimeout(connect, 4000);
-        }
+        if (disposed) return;
+        const delay = retryDelayMs;
+        retryDelayMs = Math.min(retryDelayMs * 2, 16000);
+        retryTimer = window.setTimeout(() => {
+          if (disposed) return;
+          void api.refreshAccessToken().then((refreshed) => {
+            if (disposed) return;
+            const hasToken =
+              Boolean(refreshed) || Boolean(window.localStorage.getItem(ACCESS_TOKEN_KEY));
+            if (hasToken) {
+              connect();
+            } else {
+              clearStoredTokens();
+            }
+          });
+        }, delay);
       };
     };
 
@@ -224,7 +239,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (retryTimer) window.clearTimeout(retryTimer);
       if (overviewTimer) window.clearInterval(overviewTimer);
     };
-  }, [api, permissionTree, pushThroughputSample, user]);
+  }, [api, clearStoredTokens, permissionTree, pushThroughputSample, user]);
 
   const subscribeSSE = useCallback((listener: SSEListener) => {
     listenersRef.current.add(listener);

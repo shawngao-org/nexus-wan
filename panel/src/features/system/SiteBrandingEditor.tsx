@@ -9,7 +9,12 @@ import {
   Save,
   Sparkles,
 } from 'lucide-react';
-import type { AnnouncementTone, SiteBrandingConfig } from '@nexuswan/shared';
+import {
+  sanitizeHttpUrl,
+  sanitizeImageUrl,
+  type AnnouncementTone,
+  type SiteBrandingConfig,
+} from '@nexuswan/shared';
 import {
   AccentColorPicker,
   Badge,
@@ -148,6 +153,22 @@ export function SiteBrandingEditor({ canEdit }: { canEdit: boolean }) {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canEdit) return;
+    if (draft.logo_url.trim() && !sanitizeImageUrl(draft.logo_url)) {
+      toast.error('站点 Logo 地址仅支持 http(s)://、站内 /... 路径或本地图片上传');
+      return;
+    }
+    if (draft.favicon_url.trim() && !sanitizeImageUrl(draft.favicon_url)) {
+      toast.error('网页图标地址仅支持 http(s)://、站内 /... 路径或本地图片上传');
+      return;
+    }
+    if (draft.icp_url.trim() && !sanitizeHttpUrl(draft.icp_url)) {
+      toast.error('ICP 备案跳转链接仅支持 http:// 或 https:// 协议');
+      return;
+    }
+    if (draft.police_url.trim() && !sanitizeHttpUrl(draft.police_url)) {
+      toast.error('公安备案跳转链接仅支持 http:// 或 https:// 协议');
+      return;
+    }
     setSaving(true);
     try {
       const updated = await api.updateSiteBranding({
